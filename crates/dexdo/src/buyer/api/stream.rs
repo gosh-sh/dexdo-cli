@@ -13,16 +13,47 @@ pub(super) enum StreamError {
     Interrupted(tonic::Status),
     AnswerInterrupted(tonic::Status),
     Local(String),
+    Protocol(tonic::Status),
 }
 
 impl StreamError {
+    pub(super) fn proxy_response(
+        &self,
+        response: axum::response::Response,
+    ) -> axum::response::Response {
+        self.proxy_response_with_headers(response, &[])
+    }
+
+    pub(super) fn proxy_response_with_headers(
+        &self,
+        response: axum::response::Response,
+        headers: &[dexdo_proto::Header],
+    ) -> axum::response::Response {
+        use crate::proxy_status;
+        match self {
+            Self::Upstream(status)
+            | Self::Interrupted(status)
+            | Self::AnswerInterrupted(status) => {
+                proxy_status::buyer_grpc_with_headers(response, status, headers)
+            }
+            Self::Protocol(_) => {
+                proxy_status::buyer_http_error(response, headers, "http_protocol_error")
+            }
+            Self::Local(_) => {
+                proxy_status::buyer_http_error(response, headers, "http_request_denied")
+            }
+        }
+    }
+
     pub(super) fn protocol_error(message: impl Into<String>) -> Self {
-        Self::Interrupted(tonic::Status::data_loss(message))
+        Self::Protocol(tonic::Status::data_loss(message))
     }
 
     pub(super) fn policy_action(&self, received: u64) -> super::StreamErrorPolicyAction {
-        if matches!(self, Self::Interrupted(_) | Self::AnswerInterrupted(_))
-            || matches!(self, Self::Upstream(status) if dexdo_proto::upstream_output_started(status).is_some())
+        if matches!(
+            self,
+            Self::Interrupted(_) | Self::AnswerInterrupted(_) | Self::Protocol(_)
+        ) || matches!(self, Self::Upstream(status) if dexdo_proto::upstream_output_started(status).is_some())
             || received == 0 && self.is_retryable_upstream()
         {
             super::StreamErrorPolicyAction::RequestScoped
@@ -55,7 +86,8 @@ impl StreamError {
         match self {
             Self::Upstream(status)
             | Self::Interrupted(status)
-            | Self::AnswerInterrupted(status) => status.message(),
+            | Self::AnswerInterrupted(status)
+            | Self::Protocol(status) => status.message(),
             Self::Local(message) => message,
         }
     }
@@ -72,7 +104,8 @@ impl std::fmt::Display for StreamError {
         match self {
             Self::Upstream(status)
             | Self::Interrupted(status)
-            | Self::AnswerInterrupted(status) => status.fmt(formatter),
+            | Self::AnswerInterrupted(status)
+            | Self::Protocol(status) => status.fmt(formatter),
             Self::Local(message) => formatter.write_str(message),
         }
     }

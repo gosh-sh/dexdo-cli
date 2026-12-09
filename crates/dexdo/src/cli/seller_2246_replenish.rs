@@ -236,7 +236,19 @@ where
             .get(&deals::normalize_addr(&next.token_contract))
             .filter(|record| record.market == next)
             .context("replenishment has no matching provision record")?;
-        let (chain, upstream) = backend(&next).await?;
+        let (chain, upstream) = {
+            let activation = dexdo::seller::retry_seller_read_operation(
+                &next.token_contract,
+                "activation",
+                || backend(&next),
+            );
+            tokio::pin!(activation);
+            tokio::select! {
+                biased;
+                _ = stopped(stop.clone()) => return Ok(()),
+                result = &mut activation => result?,
+            }
+        };
         if record.provision_pending {
             deals::persist_provision_pending(&record.path, false)?;
         }

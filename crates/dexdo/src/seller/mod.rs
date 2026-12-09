@@ -23,9 +23,7 @@ pub use models::{Capabilities, ModelConfig, ModelsConfig, SampleAlgorithm};
 pub use upstream::{anthropic::AnthropicConfig, openai::OpenAiConfig, UpstreamConfig};
 
 use anyhow::{anyhow, bail, Result};
-use dexdo_core::params::{
-    MIN_STREAM_BUY_TICKS, SELLER_OPEN_STATE_INITIAL_BACKOFF, SELLER_OPEN_STATE_READ_ATTEMPTS,
-};
+use dexdo_core::params::MIN_STREAM_BUY_TICKS;
 use dexdo_core::{
     normalize_wallet_address, order_flags, ChainBackend, DealChainState, DealSubscription,
     Handover, LocalNote, Match, MatchWatchCursor, MatchedFill, Note, OrderBookOrder, SellOffer,
@@ -47,6 +45,103 @@ const SELLER_MATCH_WATCH_CURSOR_VERSION: u32 = 1;
 
 fn display_token_contract(token_contract: &str) -> String {
     dexdo_core::address::display_self_dapp(token_contract)
+}
+
+/// Preserve local I/O causes so an unavailable store cannot be confused with corrupt accounting.
+pub fn local_accounting_error(error: anyhow::Error) -> dexdo_core::ChainError {
+    if storage_unavailable(&error) {
+        dexdo_core::ChainError::StorageUnavailable(format!("{error:#}"))
+    } else {
+        dexdo_core::ChainError::Chain(format!("{error:#}"))
+    }
+}
+
+pub fn storage_unavailable(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::Interrupted
+                    | std::io::ErrorKind::StorageFull
+                    | std::io::ErrorKind::QuotaExceeded
+                    | std::io::ErrorKind::ResourceBusy
+                    | std::io::ErrorKind::ReadOnlyFilesystem
+            )
+        })
+    })
+}
+
+pub fn recoverable_seller_read(error: &anyhow::Error) -> bool {
+    // A readiness refusal stays terminal before SELL. Its probe's I/O timeout is not a storage read.
+    if error
+        .chain()
+        .any(|cause| cause.is::<liveness::HealthFailure>())
+    {
+        return false;
+    }
+    error.chain().any(|cause| {
+        cause.is::<dexdo_core::ChainError>()
+            || cause.is::<reqwest::Error>()
+            || cause.is::<tonic::Status>()
+    }) || dexdo_core::chain::is_transient_read_failure(error)
+        || storage_unavailable(error)
+}
+
+/// Retry chain reads of any error type and unavailable local persistence. Local validation errors
+/// still fail before any write; callers must never wrap an on-chain submit.
+pub async fn retry_seller_read<T, F, Fut>(token_contract: &str, read: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    retry_seller_read_operation(token_contract, "read", read).await
+}
+
+pub async fn retry_seller_read_operation<T, F, Fut>(
+    token_contract: &str,
+    operation: &'static str,
+    mut read: F,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    loop {
+        match read().await {
+            Err(error) if recoverable_seller_read(&error) => {
+                crate::telemetry::seller_external_call_failed(token_contract, operation, &error);
+                tracing::warn!(token_contract = %display_token_contract(token_contract), %error,
+                    "seller retained paid-deal recovery after an unavailable read or local store");
+                tokio::time::sleep(
+                    dexdo_core::params::ClaimConfirmationParams::canonical().poll_interval,
+                )
+                .await;
+            }
+            result => return result,
+        }
+    }
+}
+
+// These backend methods mix external reads and local note validation. Only their typed
+// read failures may retry; a successfully read withdrawn/stale/underfunded note must refuse.
+pub async fn retry_seller_note_check<F, Fut>(tc: &str, mut check: F) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<(), dexdo_core::ChainError>>,
+{
+    retry_seller_read_operation(tc, "note", || {
+        let check = check();
+        async move {
+            check.await.map_err(|error| match error {
+                dexdo_core::ChainError::Transport(_) => error.into(),
+                _ => anyhow::anyhow!("{error}"),
+            })
+        }
+    })
+    .await
 }
 
 /// Seller configuration for one stream.
@@ -294,10 +389,8 @@ impl SellerMatchWatchCursor {
             }
             Ok(_) => Self::new(token_contract),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::new(token_contract),
-            Err(e) => Err(anyhow::anyhow!(
-                "read seller watch cursor {}: {e}",
-                path.display()
-            )),
+            Err(e) => Err(anyhow::Error::new(e)
+                .context(format!("read seller watch cursor {}", path.display()))),
         }
     }
 
@@ -305,21 +398,25 @@ impl SellerMatchWatchCursor {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(|e| {
-                    anyhow::anyhow!("create seller watch cursor dir {}: {e}", parent.display())
+                    anyhow::Error::new(e).context(format!(
+                        "create seller watch cursor dir {}",
+                        parent.display()
+                    ))
                 })?;
             }
         }
         let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
         let bytes = serde_json::to_vec_pretty(self)?;
         std::fs::write(&tmp, bytes).map_err(|e| {
-            anyhow::anyhow!("write seller watch cursor temp {}: {e}", tmp.display())
+            anyhow::Error::new(e)
+                .context(format!("write seller watch cursor temp {}", tmp.display()))
         })?;
         std::fs::rename(&tmp, path).map_err(|e| {
-            anyhow::anyhow!(
-                "commit seller watch cursor {} from temp {}: {e}",
+            anyhow::Error::new(e).context(format!(
+                "commit seller watch cursor {} from temp {}",
                 path.display(),
                 tmp.display()
-            )
+            ))
         })
     }
 }
@@ -879,36 +976,18 @@ pub async fn serve_match(
 async fn read_opened_with_retry(
     chain: &dyn ChainBackend,
     token_contract: &TokenContract,
-) -> Result<bool> {
-    let token_contract_display = display_token_contract(token_contract);
-    let mut last_failure = String::new();
-    for attempt in 1..=SELLER_OPEN_STATE_READ_ATTEMPTS {
+) -> Result<Option<bool>> {
+    loop {
         match chain.deal_state(token_contract).await {
-            Ok(Some(state)) => return Ok(state.opened),
-            Ok(None) => {
-                last_failure = "getState returned no TokenContract state".to_string();
-            }
-            Err(error @ dexdo_core::ChainError::Transport(_)) => return Err(error.into()),
+            Ok(Some(state)) => return Ok(Some(state.opened)),
+            Ok(None) => return Ok(None),
             Err(error) => {
-                last_failure = format!("getState failed: {error}");
+                crate::telemetry::seller_external_call_failed(token_contract, "read", &error);
             }
         }
-        if attempt < SELLER_OPEN_STATE_READ_ATTEMPTS {
-            let delay = SELLER_OPEN_STATE_INITIAL_BACKOFF * attempt as u32;
-            tracing::warn!(
-                token_contract = %token_contract_display,
-                attempt,
-                max_attempts = SELLER_OPEN_STATE_READ_ATTEMPTS,
-                backoff_ms = delay.as_millis(),
-                failure = %last_failure,
-                "seller open decision state read failed; retrying"
-            );
-            tokio::time::sleep(delay).await;
-        }
+        tokio::time::sleep(dexdo_core::params::ClaimConfirmationParams::canonical().poll_interval)
+            .await;
     }
-    bail!(
-        "TokenContract {token_contract_display} getState unreadable after {SELLER_OPEN_STATE_READ_ATTEMPTS} attempts; refusing to skip open_stream: {last_failure}"
-    )
 }
 
 async fn retry_funded_match_read<T, F, Fut>(
@@ -922,20 +1001,28 @@ where
 {
     loop {
         match read().await {
-            Err(error)
-                if matches!(
-                    error.downcast_ref::<dexdo_core::ChainError>(),
-                    Some(dexdo_core::ChainError::Transport(_))
-                ) && !seller.server_task.is_finished() =>
-            {
+            Err(error) if recoverable_seller_read(&error) && !seller.server_task.is_finished() => {
+                crate::telemetry::seller_external_call_failed(token_contract, "read", &error);
                 tracing::warn!(
                     token_contract = %display_token_contract(token_contract),
                     %error,
                     "seller match setup read failed; retaining funded deal"
                 );
+                if storage_unavailable(&error) {
+                    seller.state.pause_deal(token_contract, "setup");
+                } else {
+                    seller
+                        .state
+                        .report_chain_unavailable_for(token_contract, "setup");
+                }
                 tokio::time::sleep(dexdo_core::params::DEFAULT_MATCH_POLL_INTERVAL).await;
             }
-            result => return result,
+            result => {
+                if result.is_ok() {
+                    seller.state.resume_deal(token_contract, "setup");
+                }
+                return result;
+            }
         }
     }
 }
@@ -1075,17 +1162,26 @@ async fn provision_match_with_cursor(
             Ok((state, deal, bounds, opened))
         })
         .await?;
-    seller.state.register_stream_with_claim_bounds(
-        &cfg.token_contract,
-        m.buyer_pubkey,
-        cfg.mock_token_count,
-        state,
-        deal,
-        bounds,
-    )?;
+    let Some(opened) = opened else {
+        return Ok(());
+    };
+    retry_seller_read(&cfg.token_contract, || async {
+        seller.state.register_stream_with_claim_bounds(
+            &cfg.token_contract,
+            m.buyer_pubkey.clone(),
+            cfg.mock_token_count,
+            state,
+            deal,
+            bounds,
+        )
+    })
+    .await?;
     if !opened {
         if let Some(cursor) = cursor {
-            tls::persist_handover(cursor, &enc, &handover)?;
+            retry_seller_read(&cfg.token_contract, || async {
+                tls::persist_handover(cursor, &enc, &handover)
+            })
+            .await?;
         }
         loop {
             match chain
@@ -1093,10 +1189,12 @@ async fn provision_match_with_cursor(
                 .await
             {
                 Ok(()) => break,
-                Err(
-                    error @ (dexdo_core::ChainError::Transport(_)
-                    | dexdo_core::ChainError::OpenUnconfirmed(_)),
-                ) => {
+                Err(error) => {
+                    crate::telemetry::seller_external_call_failed(
+                        &cfg.token_contract,
+                        "open",
+                        &error,
+                    );
                     tracing::warn!(
                         token_contract = %display_token_contract(&cfg.token_contract),
                         %error,
@@ -1114,15 +1212,18 @@ async fn provision_match_with_cursor(
                             }
                             Ok(Some(state)) if state.funded && !state.is_stopped() => break,
                             Ok(_) => return Err(error.into()),
-                            Err(dexdo_core::ChainError::Transport(_)) => {
+                            Err(error) => {
+                                crate::telemetry::seller_external_call_failed(
+                                    &cfg.token_contract,
+                                    "read",
+                                    &error,
+                                );
                                 tokio::time::sleep(dexdo_core::params::DEFAULT_MATCH_POLL_INTERVAL)
                                     .await;
                             }
-                            Err(error) => return Err(error.into()),
                         }
                     }
                 }
-                Err(error) => return Err(error.into()),
             }
         }
     } else {
@@ -1171,9 +1272,15 @@ async fn poll_match(
             bail!("TokenContract {} ended before its authoritative match was recovered; capacity remains unresolved", display_token_contract(&cfg.token_contract));
         }
     }
-    let fills = chain
-        .poll_seller_fills(seller.signing_note(chain), &mut cursor.source)
-        .await?;
+    // A saved fill already accounts for this exact TC. Known/opened legacy deals without one
+    // need the full recovery below, not an incremental poll followed by the same history again.
+    let fills = if cursor.fill.is_none() && !known_matched && cursor.opened_at_unix.is_none() {
+        chain
+            .poll_seller_fills(seller.signing_note(chain), &mut cursor.source)
+            .await?
+    } else {
+        Vec::new()
+    };
     let mut matching = fills
         .into_iter()
         .filter(|fill| {
@@ -1310,20 +1417,17 @@ async fn wait_for_match_inner(
         let (cursor, found) =
             match poll_match(seller, chain, cfg, &watch.cursor_path, known_matched).await {
                 Ok(polled) => polled,
-                Err(error)
-                    if error
-                        .downcast_ref::<dexdo_core::ChainError>()
-                        .is_some_and(|error| {
-                            matches!(error, dexdo_core::ChainError::Transport(_))
-                                || matches!(error, dexdo_core::ChainError::NoMatch(tc)
-                                    if known_matched && tc.eq_ignore_ascii_case(&cfg.token_contract))
-                        }) =>
-                {
+                Err(error) if recoverable_seller_read(&error) => {
+                    crate::telemetry::seller_external_call_failed(
+                        &cfg.token_contract,
+                        "read",
+                        &error,
+                    );
                     tracing::warn!(
                         event = "seller_match_watch_network_error",
                         token_contract = %display_token_contract(&cfg.token_contract),
                         error = %error,
-                        "transient seller match read; keeping gateway alive"
+                        "seller match read failed; keeping gateway alive"
                     );
                     tokio::time::sleep(watch.poll_interval).await;
                     continue;
@@ -1331,10 +1435,16 @@ async fn wait_for_match_inner(
                 Err(error) => return Err(error),
             };
         if let Some(m) = found {
-            cursor.save(&watch.cursor_path)?;
+            retry_seller_read(&cfg.token_contract, || async {
+                cursor.save(&watch.cursor_path)
+            })
+            .await?;
             return Ok(m);
         }
-        cursor.save(&watch.cursor_path)?;
+        retry_seller_read(&cfg.token_contract, || async {
+            cursor.save(&watch.cursor_path)
+        })
+        .await?;
         tokio::time::sleep(watch.poll_interval).await;
     }
 }
@@ -1346,7 +1456,13 @@ pub async fn recover_known_match_fill(
     watch: &SellerMatchWatchConfig,
     matched: &Match,
 ) -> Result<()> {
-    if read_seller_fill_lineage(&watch.cursor_path, &cfg.token_contract)?.is_none() {
+    let fill = retry_funded_match_read(seller, &cfg.token_contract, || async {
+        #[cfg(test)]
+        tests::before_recovery_cursor_read(&watch.cursor_path)?;
+        read_seller_fill_lineage(&watch.cursor_path, &cfg.token_contract)
+    })
+    .await?;
+    if fill.is_none() {
         let recovered = wait_for_known_match(seller, chain, cfg, watch).await?;
         if recovered.token_contract != matched.token_contract
             || recovered.buyer_pubkey != matched.buyer_pubkey
@@ -1374,9 +1490,15 @@ pub async fn serve_watched_match(
         Some(&watch.cursor_path),
     )
     .await?;
-    let mut cursor = SellerMatchWatchCursor::load_or_new(&watch.cursor_path, &cfg.token_contract)?;
+    let mut cursor = retry_seller_read(&cfg.token_contract, || async {
+        SellerMatchWatchCursor::load_or_new(&watch.cursor_path, &cfg.token_contract)
+    })
+    .await?;
     cursor.opened_at_unix.get_or_insert(now_unix()?);
-    cursor.save(&watch.cursor_path)?;
+    retry_seller_read(&cfg.token_contract, || async {
+        cursor.save(&watch.cursor_path)
+    })
+    .await?;
     Ok(matched)
 }
 
@@ -1403,6 +1525,9 @@ mod tests {
     use proptest::prelude::*;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Mutex;
+
+    include!("read_recovery_2294_tests.rs");
+    include!("history_reads_2211_tests.rs");
 
     async fn gateway_request(
         client: &mut GatewayClient<tonic::transport::Channel>,
@@ -3097,7 +3222,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn issue_2030_direct_match_saves_fill_before_failed_open_and_recovers_on_restart() {
+    async fn issue_2299_direct_match_retries_rejected_open_and_preserves_fill_on_restart() {
         let (_dir, cursor_path) = temp_cursor_path("2030-direct");
         let seller = test_seller();
         let cfg = test_cfg("tc-2030-direct");
@@ -3114,7 +3239,7 @@ mod tests {
         };
         serve_watched_match(&seller, &backend, &cfg, &watch, matched)
             .await
-            .unwrap_err();
+            .unwrap();
         let saved = read_seller_fill_lineage(&cursor_path, &cfg.token_contract)
             .unwrap()
             .unwrap();
@@ -3580,8 +3705,24 @@ mod tests {
         assert_eq!(backend.opens.load(Ordering::Relaxed), 1);
     }
 
-    #[tokio::test]
-    async fn unreadable_get_state_fails_loud_without_opening() {
+    #[tokio::test(start_paused = true)]
+    async fn issue_2299_missing_open_state_does_not_retry_or_submit() {
+        let backend = PollBackend::new(None, None, 1);
+        backend.cleaned_up.store(true, Ordering::Relaxed);
+        let result = tokio::time::timeout(
+            dexdo_core::params::ClaimConfirmationParams::canonical().poll_interval,
+            read_opened_with_retry(&backend, &"tc-terminal-2299".to_owned()),
+        )
+        .await
+        .expect("successful account absence is not a failed external call")
+        .unwrap();
+        assert_eq!(result, None);
+        assert_eq!(backend.state_reads.load(Ordering::Relaxed), 1);
+        assert_eq!(backend.opens.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn issue_2299_get_state_recovers_beyond_the_old_attempt_limit() {
         let seller = test_seller();
         let cfg = test_cfg("tc-unreadable-state");
         let buyer = LocalNote::generate();
@@ -3590,23 +3731,18 @@ mod tests {
             true,
             false,
         )
-        .with_state_failures(SELLER_OPEN_STATE_READ_ATTEMPTS as u64);
+        .with_state_failures(10);
 
-        let error = provision_match(
+        provision_match(
             &seller,
             &backend,
             &cfg,
             sample_match("tc-unreadable-state", buyer.pubkey()),
         )
         .await
-        .expect_err("unreadable getState must fail closed");
-
-        assert!(error
-            .to_string()
-            .contains("getState unreadable after 3 attempts"));
-        assert!(error.to_string().contains("refusing to skip open_stream"));
-        assert_eq!(backend.state_reads.load(Ordering::Relaxed), 4);
-        assert_eq!(backend.opens.load(Ordering::Relaxed), 0);
+        .expect("state reads keep retrying until the same deal can open");
+        assert_eq!(backend.state_reads.load(Ordering::Relaxed), 12);
+        assert_eq!(backend.opens.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

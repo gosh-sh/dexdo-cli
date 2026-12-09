@@ -50,6 +50,7 @@ impl Issue2147Fixture {
                 frame_model: "vendor--exact--v1".to_string(),
                 api_key_env: "PATH".to_string(),
                 identity_aliases: Vec::new(),
+                ..Default::default()
             })
         };
         let note = Arc::new(LocalNote::generate());
@@ -197,57 +198,51 @@ async fn issue_2147_failed_pool_candidate_preserves_active_requests_and_can_reco
     let recovery_before = std::fs::read(&record.path).unwrap();
     fixture.request_a().await;
     let state_before = std::fs::read(fixture.root.path().join("active.chainstate.json")).unwrap();
-    for attempt in 1..=2 {
-        fixture.candidate.inspection_fail_once.store(true, Ordering::Relaxed);
-        let shutdown = std::future::pending::<()>().fuse();
-        tokio::pin!(shutdown);
-        let mut shutdown_requested = false;
-        let error = prepare_pool_deal_reporting_identity(
+    fixture
+        .candidate
+        .inspection_fail_once
+        .store(true, Ordering::Relaxed);
+    let shutdown = std::future::pending::<()>().fuse();
+    tokio::pin!(shutdown);
+    let mut shutdown_requested = false;
+    {
+        let context = fixture.context();
+        let recovery = prepare_pool_deal_reporting_identity(
             &fixture.seller,
             &fixture.deal,
-            &fixture.context(),
+            &context,
             false,
             shutdown.as_mut(),
             &mut shutdown_requested,
-        )
-        .await
-        .err()
-        .expect("B's chain read failure must refuse admission");
-        assert!(format!("{error:#}").contains("injected restart after provision"), "{error:#}");
+        );
+        tokio::pin!(recovery);
+        tokio::select! {
+            _ = &mut recovery => panic!("a failed read must remain pending for recovery"),
+            _ = tokio::time::sleep(dexdo_core::params::ClaimConfirmationParams::canonical().poll_interval / 10) => {}
+        }
         assert_eq!(fixture.attempts.load(Ordering::SeqCst), 0);
         assert_eq!(fixture.candidate.post_calls.load(Ordering::Relaxed), 0);
         assert!(!fixture.candidate.cancel_submitted.load(Ordering::Relaxed));
-        assert!(!shutdown_requested);
         assert_eq!(
             std::fs::read(&record.path).unwrap(),
             recovery_before,
-            "B retains its durable pending handle and nonce"
+            "B retains its durable pending handle and nonce during the outage"
         );
         assert!(!fixture.seller.server_task.is_finished());
         assert_eq!(
             std::fs::read(fixture.root.path().join("active.chainstate.json")).unwrap(),
             state_before
         );
-        let delivery = fixture.seller.state.delivery(&fixture.active_tc);
-        assert_eq!(delivery.count.load(Ordering::Acquire), 2 * attempt);
-        assert!(!delivery.done.load(Ordering::Acquire));
         fixture.request_a().await;
+        let delivery = fixture.seller.state.delivery(&fixture.active_tc);
+        assert_eq!(delivery.count.load(Ordering::Acquire), 4);
+        assert!(!delivery.done.load(Ordering::Acquire));
+        assert!(matches!(
+            recovery.await.unwrap(),
+            PoolDealStart::Watching(None)
+        ));
     }
-    let shutdown = std::future::pending::<()>().fuse();
-    tokio::pin!(shutdown);
-    assert!(matches!(
-        prepare_pool_deal_reporting_identity(
-            &fixture.seller,
-            &fixture.deal,
-            &fixture.context(),
-            false,
-            shutdown.as_mut(),
-            &mut false,
-        )
-        .await
-        .unwrap(),
-        PoolDealStart::Watching(None)
-    ));
+    assert!(!shutdown_requested);
     assert_eq!(fixture.candidate.post_calls.load(Ordering::Relaxed), 1);
     // Re-entering recovery adopts the matched deal rather than submitting a second SELL.
     prepare_pool_deal_reporting_identity(
@@ -402,21 +397,37 @@ async fn issue_2264_candidate_is_admitted_during_reported_throttling() {
     let fixture = Issue2147Fixture::new().await;
     fixture.request_a().await;
     let timeout = SellerLivenessParams::canonical().health_check_timeout;
-    assert_eq!(dexdo::telemetry::probe_upstream(&fixture.deal.upstream, timeout).await, "throttled");
+    assert_eq!(
+        dexdo::telemetry::probe_upstream(&fixture.deal.upstream, timeout).await,
+        "throttled"
+    );
     let before = std::fs::read(fixture.root.path().join("active.chainstate.json")).unwrap();
     let shutdown = std::future::pending::<()>().fuse();
     tokio::pin!(shutdown);
     assert!(matches!(
         prepare_pool_deal_reporting_identity(
-            &fixture.seller, &fixture.deal, &fixture.context(), false, shutdown.as_mut(), &mut false,
-        ).await.unwrap(),
+            &fixture.seller,
+            &fixture.deal,
+            &fixture.context(),
+            false,
+            shutdown.as_mut(),
+            &mut false,
+        )
+        .await
+        .unwrap(),
         PoolDealStart::Watching(None)
     ));
     assert_eq!(fixture.attempts.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.candidate.post_calls.load(Ordering::Relaxed), 1);
-    assert_eq!(std::fs::read(fixture.root.path().join("active.chainstate.json")).unwrap(), before);
+    assert_eq!(
+        std::fs::read(fixture.root.path().join("active.chainstate.json")).unwrap(),
+        before
+    );
     fixture.request_a().await;
-    assert_eq!(dexdo::telemetry::probe_upstream(&fixture.deal.upstream, timeout).await, "throttled");
+    assert_eq!(
+        dexdo::telemetry::probe_upstream(&fixture.deal.upstream, timeout).await,
+        "throttled"
+    );
     assert!(!fixture.candidate.cancel_submitted.load(Ordering::Relaxed));
 }
 
@@ -429,15 +440,30 @@ async fn issue_2264_resting_deal_opens_while_another_sell_waits_for_its_ack() {
 
 async fn issue_2264_admission_order(fresh_first: bool) {
     let root = tempfile::tempdir().unwrap();
-    let seller = dexdo::seller::start_gateway("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let seller = dexdo::seller::start_gateway("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
     let gateway = seller.listen_addr.to_string();
     let fills = Arc::new(Mutex::new(Vec::new()));
-    let a = Arc::new(PoolTestBackend::new(
-        fills.clone(), format!("0:{}", "1".repeat(64)), 4, 4, false, i64::MAX - 2,
-    ).resting_unexpired(true));
+    let a = Arc::new(
+        PoolTestBackend::new(
+            fills.clone(),
+            format!("0:{}", "1".repeat(64)),
+            4,
+            4,
+            false,
+            i64::MAX - 2,
+        )
+        .resting_unexpired(true),
+    );
     let ack = Arc::new(tokio::sync::Semaphore::new(0));
     let mut b = PoolTestBackend::new(
-        fills, format!("0:{}", "2".repeat(64)), 4, 4, false, i64::MAX - 1,
+        fills,
+        format!("0:{}", "2".repeat(64)),
+        4,
+        4,
+        false,
+        i64::MAX - 1,
     );
     b.ambiguous_post_once.store(true, Ordering::Relaxed);
     b.post_ack = Some(ack.clone());
@@ -461,15 +487,26 @@ async fn issue_2264_admission_order(fresh_first: bool) {
     };
     let policy = pool_test_policy(2);
     let mut shutdown_requested = false;
-    let candidates = if fresh_first { vec![deal_b, deal_a] } else { vec![deal_a, deal_b] };
+    let candidates = if fresh_first {
+        vec![deal_b, deal_a]
+    } else {
+        vec![deal_a, deal_b]
+    };
     let pool = run_seller_pool(
-        &seller, candidates, context, &policy, &mut provision,
-        shutdown.as_mut(), &mut shutdown_requested,
+        &seller,
+        candidates,
+        context,
+        &policy,
+        &mut provision,
+        shutdown.as_mut(),
+        &mut shutdown_requested,
     );
     let match_deal = |backend: &PoolTestBackend, order_id| {
         backend.owner_fills.lock().unwrap().push((
-            backend.created_at, MatchedFill {
-                order_id, token_contract: backend.token_contract.clone(),
+            backend.created_at,
+            MatchedFill {
+                order_id,
+                token_contract: backend.token_contract.clone(),
                 ticks: u128::from(backend.matched_ticks),
                 price_per_tick: u128::from(backend.price_per_tick),
             },
@@ -501,6 +538,8 @@ async fn issue_2264_admission_order(fresh_first: bool) {
     };
     let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         tokio::join!(pool, buyer)
-    }).await.expect("A must open before B is released, then B must recover its own match");
+    })
+    .await
+    .expect("A must open before B is released, then B must recover its own match");
     result.unwrap();
 }

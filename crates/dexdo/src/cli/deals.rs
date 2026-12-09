@@ -360,8 +360,9 @@ pub(crate) fn handle_path(dir: &Path, handle: &str) -> PathBuf {
 }
 
 pub(crate) fn save_deal_handle(dir: &Path, handle: &DealHandle) -> Result<PathBuf> {
-    std::fs::create_dir_all(dir)
-        .map_err(|e| anyhow::anyhow!("create deals dir {}: {e}", dir.display()))?;
+    std::fs::create_dir_all(dir).map_err(|e| {
+        anyhow::Error::new(e).context(format!("create deals dir {}", dir.display()))
+    })?;
     let path = handle_path(dir, &handle.handle);
     let _lock = acquire_deal_record_lock(&path)?;
     // A runtime restart rewrites the same durable identity. Retain a valid observation already in
@@ -398,8 +399,9 @@ pub(crate) fn load_deal_handle(path: &Path) -> Result<DealHandle> {
 }
 
 pub(crate) fn load_deal_record(path: &Path) -> Result<DealRecord> {
-    let s = std::fs::read_to_string(path)
-        .map_err(|e| anyhow::anyhow!("read deal handle {}: {e}", path.display()))?;
+    let s = std::fs::read_to_string(path).map_err(|e| {
+        anyhow::Error::new(e).context(format!("read deal handle {}", path.display()))
+    })?;
     let probe: DealHandleVersionProbe = serde_json::from_str(&s)
         .map_err(|e| anyhow::anyhow!("parse deal handle {}: {e}", path.display()))?;
     let handle = path
@@ -599,19 +601,19 @@ fn open_deal_record_lock(path: &Path) -> Result<std::fs::File> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    options
-        .open(&lock_path)
-        .map_err(|error| anyhow::anyhow!("open deal-record lock {}: {error}", lock_path.display()))
+    options.open(&lock_path).map_err(|error| {
+        anyhow::Error::new(error).context(format!("open deal-record lock {}", lock_path.display()))
+    })
 }
 
 fn acquire_deal_record_lock(path: &Path) -> Result<DealRecordLock> {
     let file = open_deal_record_lock(path)?;
     fs2::FileExt::lock_exclusive(&file).map_err(|error| {
-        anyhow::anyhow!(
-            "lock deal record {} through {}: {error}",
+        anyhow::Error::new(error).context(format!(
+            "lock deal record {} through {}",
             path.display(),
             deal_record_lock_path(path).display()
-        )
+        ))
     })?;
     Ok(DealRecordLock { file })
 }
@@ -643,6 +645,19 @@ fn skipped_handle_warning(path: &Path, error: &anyhow::Error) -> String {
 }
 
 pub(crate) fn list_deal_handles(dir: &Path) -> Result<Vec<(PathBuf, DealHandle)>> {
+    list_deal_handles_inner(dir, false)
+}
+
+// Seller restoration must retry a temporarily unreadable handle rather than forget its deal.
+// Keep the existing lenient schema/parse handling and other commands' listing behavior.
+pub(crate) fn list_seller_recovery_handles(dir: &Path) -> Result<Vec<(PathBuf, DealHandle)>> {
+    list_deal_handles_inner(dir, true)
+}
+
+fn list_deal_handles_inner(
+    dir: &Path,
+    recover_storage: bool,
+) -> Result<Vec<(PathBuf, DealHandle)>> {
     let mut out = Vec::new();
     // the reason the sweep skipped something, kept in case it ends up with nothing to
     // return. The FIRST is kept rather than the last: `read_dir` order is arbitrary, so "the last
@@ -653,7 +668,7 @@ pub(crate) fn list_deal_handles(dir: &Path) -> Result<Vec<(PathBuf, DealHandle)>
         return Ok(out);
     }
     for entry in std::fs::read_dir(dir)
-        .map_err(|e| anyhow::anyhow!("read deals dir {}: {e}", dir.display()))?
+        .map_err(|e| anyhow::Error::new(e).context(format!("read deals dir {}", dir.display())))?
     {
         let entry = entry?;
         let p = entry.path();
@@ -687,6 +702,9 @@ pub(crate) fn list_deal_handles(dir: &Path) -> Result<Vec<(PathBuf, DealHandle)>
             // deal that silently is not there, on the money path, which is what exists to
             // prevent. It refuses whether or not a healthy handle sits beside it: a neighbour
             // cannot tell the operator what this record needs them to know.
+            Err(error) if recover_storage && dexdo::seller::storage_unavailable(&error) => {
+                return Err(error)
+            }
             Err(error) if deal_handle_schema_is_too_new(&error) => return Err(error),
             Err(error) => {
                 tracing::warn!(
@@ -1057,9 +1075,9 @@ pub(super) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         opts.access_mode(GENERIC_WRITE | READ_CONTROL | WRITE_DAC);
         opts.share_mode(FILE_SHARE_DELETE);
     }
-    let mut f = opts
-        .open(&tmp)
-        .map_err(|e| anyhow::anyhow!("create temp handle {}: {e}", tmp.display()))?;
+    let mut f = opts.open(&tmp).map_err(|e| {
+        anyhow::Error::new(e).context(format!("create temp handle {}", tmp.display()))
+    })?;
     #[cfg(windows)]
     if let Err(error) = crate::cli::windows_secret_file::protect_owner_only(&f, &tmp) {
         drop(f);
@@ -1073,11 +1091,11 @@ pub(super) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(anyhow::anyhow!("write temp handle {}: {e}", tmp.display()));
+        return Err(anyhow::Error::new(e).context(format!("write temp handle {}", tmp.display())));
     }
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        anyhow::anyhow!("rename {} -> {}: {e}", tmp.display(), path.display())
+        anyhow::Error::new(e).context(format!("rename {} -> {}", tmp.display(), path.display()))
     })
 }
 

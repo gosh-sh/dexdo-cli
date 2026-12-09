@@ -624,9 +624,10 @@ pub fn registry_identity_candidates(model_id: &str) -> Vec<String> {
     // `Srpo-Qwen-32B` and misses. Order is cost only: coverage is the same either way, since both
     // forms are always tried before the lookup gives up.
 
-    // Counted over `contracts/canonical-model-ids.md` as the lines that carry no whitespace, which
-    // is what separates a name from the file's own prose; the total agrees with the header's own
-    // arithmetic (8558 baseline - 53 merged aliases + 2428 additions + 24 catalogue delta of
+    // Counted over `contracts/canonical-model-ids.md` as it stood after its 2026-08-27 delta, taking
+    // as names the lines that carried no whitespace -- the file's membership rule then, since
+    // replaced by "every non-empty line under a producer heading" because the registry holds names
+    // with spaces in them; the total agrees with the header's own arithmetic (8558 baseline - 53 merged aliases + 2428 additions + 24 catalogue delta of
     // 2026-08-27). An earlier revision of this comment said 10952/6153/665, counted with a filter
     // that let a few header lines through.
     push_producer_free(&mut out, &alias);
@@ -881,30 +882,47 @@ impl ChainModelRegistryReader {
         self.account_boc().await.map(|_| ())
     }
 
+    pub async fn read_seller_account_once(&self) -> Result<()> {
+        self.account_boc_with_seller_retry(true).await.map(|_| ())
+    }
+
     async fn account_boc(&self) -> Result<&str> {
+        self.account_boc_with_seller_retry(false).await
+    }
+
+    async fn account_boc_with_seller_retry(&self, seller: bool) -> Result<&str> {
         let account = self
             .account_boc
             .get_or_init(|| async {
                 let read = async {
-                    let account = self
-                        .chain
-                        .client()
-                        .get_account_retrying(&self.registry_address)
+                    let account = if seller {
+                        super::seller::retry_seller_read_operation("", "registry", || async {
+                            self.chain
+                                .get_account_retrying(&self.registry_address)
+                                .await
+                                .map_err(|error| {
+                                    dexdo_core::ChainError::Transport(format!("{error:#}")).into()
+                                })
+                        })
                         .await?
-                        .ok_or_else(|| {
-                            // the refusal states the FACT it found -- no registry account at
-                            // this address on this chain -- and names both, because that is what
-                            // tells the operator whether the address or the network is wrong.
-                            anyhow::anyhow!(
-                                "no ModelRegistry at {} on network `{}` ({}): the account was not \
+                    } else {
+                        self.chain
+                            .client()
+                            .get_account_retrying(&self.registry_address)
+                            .await?
+                    }
+                    .ok_or_else(|| {
+                        // the refusal states the FACT it found -- no registry account at
+                        // this address on this chain -- and names both, because that is what
+                        // tells the operator whether the address or the network is wrong.
+                        anyhow::anyhow!(
+                            "no ModelRegistry at {} on network `{}` ({}): the account was not \
                                  found",
-                                dexdo_core::address::display(
-                                    &self.registry_address.with_workchain()
-                                ),
-                                self.chain.network(),
-                                self.chain.client().endpoint()
-                            )
-                        })?;
+                            dexdo_core::address::display(&self.registry_address.with_workchain()),
+                            self.chain.network(),
+                            self.chain.client().endpoint()
+                        )
+                    })?;
                     if !account.is_active() {
                         bail!(
                             "ModelRegistry {} on network `{}` ({}) is not active (status {})",

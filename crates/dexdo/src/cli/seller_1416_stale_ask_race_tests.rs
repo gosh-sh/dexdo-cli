@@ -361,7 +361,9 @@ fn entry(token_contract: &str, book: Arc<BookState>, order_id: u128) -> RestingE
 /// answered. `serve_attempts` was 0.
 #[tokio::test(start_paused = true)]
 async fn a_match_found_at_shutdown_is_served_not_merely_reported() {
-    let seller = test_seller();
+    let mut seller = test_seller();
+    // This stand has no gateway. Finish its placeholder task before setup decides whether to retry.
+    (&mut seller.server_task).await.unwrap();
     let book = BookState::resting(29);
     let survivors = vec![entry(UNPROVEN_TC, Arc::clone(&book), 29)];
     let deal = survivors[0].0.clone();

@@ -9,10 +9,8 @@
 use super::meter::UsageMeter;
 use super::{send_event, ProviderRequest, UpstreamEvent, UpstreamResult};
 use crate::api_format::{forwarded_response_headers, inspect_body, parse_frame, Frame, SseFrames};
-use dexdo_core::params::{
-    SellerLivenessParams, UPSTREAM_ERROR_KEY_ECHO_PREFIX_CHARS, UPSTREAM_RESPONSE_BODY_MAX_BYTES,
-    UPSTREAM_UNSTREAMED_RESPONSE_TIMEOUT,
-};
+use crate::proxy_status::{seller_error, seller_http_error, seller_http_headers};
+use dexdo_core::params::{UPSTREAM_ERROR_KEY_ECHO_PREFIX_CHARS, UPSTREAM_RESPONSE_BODY_MAX_BYTES};
 use dexdo_proto::{Header, ResponseHead};
 use futures::StreamExt;
 use tokio::sync::mpsc;
@@ -27,6 +25,8 @@ pub(super) struct ProviderCall<'a> {
     pub credentials: Vec<(&'static str, String)>,
     pub request: &'a ProviderRequest,
     pub served_model: Option<ServedModelCheck<'a>>,
+    pub first_output_timeout: std::time::Duration,
+    pub response_timeout: std::time::Duration,
 }
 
 /// A transport that produced no response, or whose body decoder died, did not answer. Request
@@ -63,7 +63,16 @@ fn retryable_transport_error(error: &reqwest::Error) -> bool {
 /// A provider HTTP refusal as the seller's own error. Throttling and a momentarily unavailable
 /// provider are marked retryable.
 pub(super) fn http_failure(status: reqwest::StatusCode) -> Status {
-    let failure = Status::unavailable(format!("upstream HTTP {status}"));
+    let mut failure = Status::unavailable(format!("upstream HTTP {status}"));
+    if matches!(status.as_u16(), 401 | 403) {
+        return seller_error(failure, "proxy_configuration_error");
+    }
+    failure.metadata_mut().insert(
+        crate::proxy_status::NAME,
+        format!("dexdo-seller; received-status={}", status.as_u16())
+            .parse()
+            .unwrap(),
+    );
     if matches!(status.as_u16(), 429 | 502 | 503) {
         dexdo_proto::retryable_upstream_status(failure)
     } else {
@@ -71,15 +80,35 @@ pub(super) fn http_failure(status: reqwest::StatusCode) -> Status {
     }
 }
 
-fn no_output_before_deadline() -> Status {
-    dexdo_proto::retryable_upstream_status(Status::deadline_exceeded(
-        "upstream produced no output before the seller deadline",
-    ))
+fn provider_timeout(timeout: std::time::Duration, stage: &str, stream: bool) -> Status {
+    let (timeout_kind, reason) = if stream {
+        ("provider_first_output", "produced no output")
+    } else {
+        ("provider_response", "did not complete its response")
+    };
+    tracing::warn!(
+        timeout_ms = timeout.as_millis(),
+        timeout_kind,
+        stage,
+        "provider deadline expired"
+    );
+    dexdo_proto::retryable_upstream_status(seller_error(Status::deadline_exceeded(format!(
+        "upstream {reason} before the seller deadline (timeout_ms={}, timeout_kind={timeout_kind}, stage={stage})",
+        timeout.as_millis(),
+    )), "http_response_timeout"))
 }
 
 fn read_failure(error: reqwest::Error, answered: bool) -> Status {
     let retryable = retryable_transport_error(&error);
-    let status = Status::unavailable(format!("upstream read failed: {}", error.without_url()));
+    let kind = if error.is_timeout() {
+        "connection_read_timeout"
+    } else {
+        "connection_terminated"
+    };
+    let status = seller_error(
+        Status::unavailable(format!("upstream read failed: {}", error.without_url())),
+        kind,
+    );
     if !answered && retryable {
         dexdo_proto::retryable_upstream_status(status)
     } else {
@@ -92,15 +121,27 @@ fn request_headers(call: &ProviderCall<'_>) -> Result<reqwest::header::HeaderMap
     use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
     let mut headers = HeaderMap::new();
     for header in &call.request.headers {
-        let name = HeaderName::from_bytes(header.name.as_bytes())
-            .map_err(|_| Status::invalid_argument("request header name is not valid HTTP"))?;
-        let value = HeaderValue::from_bytes(&header.value)
-            .map_err(|_| Status::invalid_argument("request header value is not valid HTTP"))?;
+        let name = HeaderName::from_bytes(header.name.as_bytes()).map_err(|_| {
+            seller_error(
+                Status::invalid_argument("request header name is not valid HTTP"),
+                "http_request_error",
+            )
+        })?;
+        let value = HeaderValue::from_bytes(&header.value).map_err(|_| {
+            seller_error(
+                Status::invalid_argument("request header value is not valid HTTP"),
+                "http_request_error",
+            )
+        })?;
         headers.append(name, value);
     }
     for (name, value) in &call.credentials {
-        let mut value = HeaderValue::from_str(value)
-            .map_err(|_| Status::failed_precondition("upstream key is not a valid header value"))?;
+        let mut value = HeaderValue::from_str(value).map_err(|_| {
+            seller_error(
+                Status::failed_precondition("upstream key is not a valid header value"),
+                "proxy_configuration_error",
+            )
+        })?;
         value.set_sensitive(true);
         headers.insert(*name, value);
     }
@@ -135,7 +176,10 @@ fn head_names_seller_key(head: &ResponseHead, credentials: &[(&'static str, Stri
 /// The seller's own error for a provider answer that names the seller's key: nothing of that answer
 /// reaches the buyer, and the error is final, as for a refused key.
 fn key_named_failure() -> Status {
-    Status::unavailable("the provider's answer named the seller's key and is not relayed")
+    seller_error(
+        Status::unavailable("the provider's answer named the seller's key and is not relayed"),
+        "http_protocol_error",
+    )
 }
 
 /// A frame without `data:` that is a whole JSON object stating an error: the provider answered
@@ -167,18 +211,49 @@ pub(super) async fn forward(
     call: ProviderCall<'_>,
     tx: &mpsc::Sender<UpstreamResult>,
 ) -> Result<(), Status> {
+    let mut received_headers = Vec::new();
+    forward_request(call, tx, &mut received_headers)
+        .await
+        .map_err(|status| {
+            let status = if status.metadata().contains_key(crate::proxy_status::NAME) {
+                status
+            } else {
+                seller_error(status, "http_protocol_error")
+            };
+            seller_http_error(status, &received_headers)
+        })
+}
+
+#[allow(clippy::result_large_err)]
+async fn forward_request(
+    call: ProviderCall<'_>,
+    tx: &mpsc::Sender<UpstreamResult>,
+    received_headers: &mut Vec<Header>,
+) -> Result<(), Status> {
     let stream = call.request.body.stream();
+    let timeout = if stream {
+        call.first_output_timeout
+    } else {
+        call.response_timeout
+    };
     let deadline = tokio::time::Instant::now()
-        + if stream {
-            SellerLivenessParams::canonical().health_cycle_timeout
-        } else {
-            UPSTREAM_UNSTREAMED_RESPONSE_TIMEOUT
-        };
+        .checked_add(timeout)
+        .ok_or_else(|| {
+            seller_error(
+                Status::invalid_argument("seller provider timeout exceeds the clock range"),
+                "proxy_configuration_error",
+            )
+        })?;
     // A provider redirect is never followed: it would carry the seller's key to another host.
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|_| Status::internal("provider HTTP client could not be built"))?;
+        .map_err(|_| {
+            seller_error(
+                Status::internal("provider HTTP client could not be built"),
+                "proxy_configuration_error",
+            )
+        })?;
     let send = client
         .post(&call.url)
         .headers(request_headers(&call)?)
@@ -193,25 +268,47 @@ pub(super) async fn forward(
         Ok(Ok(response)) => response,
         Ok(Err(error)) => {
             let retryable = retryable_transport_error(&error);
-            let status =
-                Status::unavailable(format!("upstream connect failed: {}", error.without_url()));
+            let kind = if error.is_timeout() {
+                "connection_timeout"
+            } else {
+                crate::proxy_status::transport_error(&error, "connection_timeout")
+            };
+            let status = seller_error(
+                Status::unavailable(format!("upstream connect failed: {}", error.without_url())),
+                kind,
+            );
             return Err(if retryable {
                 dexdo_proto::retryable_upstream_status(status)
             } else {
                 status
             });
         }
-        Err(_) => return Err(no_output_before_deadline()),
+        Err(_) => {
+            return Err(provider_timeout(
+                timeout,
+                "provider_response_headers",
+                stream,
+            ))
+        }
     };
     crate::telemetry::attempt(Some(response.status().as_u16()));
+    let mut head = response_head(&response);
+    if head_names_seller_key(&head, &call.credentials) {
+        return Err(key_named_failure());
+    }
+    *received_headers = head
+        .headers
+        .iter()
+        .filter(|header| header.name.eq_ignore_ascii_case(crate::proxy_status::NAME))
+        .cloned()
+        .collect();
+    if !response.status().is_success() {
+        seller_http_headers(&mut head.headers, response.status().as_u16());
+    }
     // A refused seller key, and a redirect the seller does not follow, stay the seller's own
     // error: the provider's body and `Location` never reach the buyer.
     if matches!(response.status().as_u16(), 401 | 403) || response.status().is_redirection() {
         return Err(http_failure(response.status()));
-    }
-    let head = response_head(&response);
-    if head_names_seller_key(&head, &call.credentials) {
-        return Err(key_named_failure());
     }
     if !response.status().is_success() {
         // The provider's error answer, under the same deadline and size limit as a whole answer.
@@ -223,15 +320,18 @@ pub(super) async fn forward(
             let item = tokio::select! {
                 _ = tx.closed() => return Ok(()),
                 item = tokio::time::timeout_at(deadline, body.next()) => {
-                    item.map_err(|_| no_output_before_deadline())?
+                    item.map_err(|_| provider_timeout(timeout, "provider_error_body", stream))?
                 }
             };
             let Some(item) = item else { break };
             let bytes = item.map_err(|error| read_failure(error, true))?;
             error.extend_from_slice(&bytes);
             if error.len() > UPSTREAM_RESPONSE_BODY_MAX_BYTES {
-                return Err(Status::resource_exhausted(
-                    "provider error answer exceeds the seller's response size limit",
+                return Err(seller_error(
+                    Status::resource_exhausted(
+                        "provider error answer exceeds the seller's response size limit",
+                    ),
+                    "http_response_body_size",
                 ));
             }
         }
@@ -284,7 +384,7 @@ async fn relay_stream(
             tokio::select! {
                 _ = tx.closed() => return Ok(()),
                 item = tokio::time::timeout_at(deadline, body.next()) => {
-                    item.map_err(|_| no_output_before_deadline())?
+                    item.map_err(|_| provider_timeout(call.first_output_timeout, "provider_first_output", true))?
                 }
             }
         };
@@ -372,14 +472,17 @@ async fn relay_body(
         let item = tokio::select! {
             _ = tx.closed() => return Ok(()),
             item = tokio::time::timeout_at(deadline, body.next()) => {
-                item.map_err(|_| no_output_before_deadline())?
+                item.map_err(|_| provider_timeout(call.response_timeout, "provider_response_body", false))?
             }
         };
         let Some(item) = item else { break };
         bytes.extend_from_slice(&item.map_err(|error| read_failure(error, false))?);
         if bytes.len() > UPSTREAM_RESPONSE_BODY_MAX_BYTES {
-            return Err(Status::resource_exhausted(
-                "provider response exceeds the seller's response size limit",
+            return Err(seller_error(
+                Status::resource_exhausted(
+                    "provider response exceeds the seller's response size limit",
+                ),
+                "http_response_body_size",
             ));
         }
     }
@@ -438,6 +541,133 @@ fn check_served_model(
 mod tests {
     use super::*;
 
+    async fn provider_response(
+        status: u16,
+        body: Vec<u8>,
+        stream: bool,
+        credentials: Vec<(&'static str, String)>,
+        mismatch: bool,
+    ) -> (Result<(), Status>, Vec<UpstreamResult>) {
+        use axum::{routing::post, Router};
+        let app = Router::new().route(
+            "/",
+            post(move || {
+                let body = body.clone();
+                async move { (http::StatusCode::from_u16(status).unwrap(), body) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let request = ProviderRequest {
+            format: crate::api_format::ApiFormat::ChatCompletions,
+            body: crate::api_format::RequestBody::parse(
+                &serde_json::to_vec(&serde_json::json!({"model":"m","stream":stream})).unwrap(),
+            )
+            .unwrap(),
+            headers: Vec::new(),
+        };
+        let check = |_: &str| mismatch.then(|| "wrong model".to_string());
+        let (tx, mut rx) = mpsc::channel(dexdo_core::params::GATEWAY_UPSTREAM_CHANNEL_CAPACITY);
+        let result = forward(
+            ProviderCall {
+                url,
+                credentials,
+                request: &request,
+                served_model: Some(&check),
+                first_output_timeout: dexdo_core::params::UPSTREAM_UNSTREAMED_RESPONSE_TIMEOUT,
+                response_timeout: dexdo_core::params::UPSTREAM_UNSTREAMED_RESPONSE_TIMEOUT,
+            },
+            &tx,
+        )
+        .await;
+        drop(tx);
+        let mut events = Vec::new();
+        while let Some(event) = rx.recv().await {
+            events.push(event);
+        }
+        task.abort();
+        (result, events)
+    }
+
+    #[tokio::test]
+    async fn proxy_status_2303_provider_protocol_and_body_limit_failures() {
+        for (status, body, stream, credentials, mismatch, expected) in [
+            (
+                200,
+                br#"{"error":{"message":"not a stream"}}"#.to_vec(),
+                true,
+                vec![],
+                false,
+                "http_protocol_error",
+            ),
+            (
+                200,
+                br#"{"model":"other","choices":[]}"#.to_vec(),
+                false,
+                vec![],
+                true,
+                "http_protocol_error",
+            ),
+            (
+                200,
+                br#"{"error":{"message":"seller-secret"}}"#.to_vec(),
+                false,
+                vec![("authorization", "Bearer seller-secret".into())],
+                false,
+                "http_protocol_error",
+            ),
+            (
+                200,
+                vec![b'x'; UPSTREAM_RESPONSE_BODY_MAX_BYTES + 1],
+                false,
+                vec![],
+                false,
+                "http_response_body_size",
+            ),
+            (
+                500,
+                vec![b'x'; UPSTREAM_RESPONSE_BODY_MAX_BYTES + 1],
+                false,
+                vec![],
+                false,
+                "http_response_body_size",
+            ),
+        ] {
+            let (result, _) = provider_response(status, body, stream, credentials, mismatch).await;
+            let Err(status) = result else {
+                panic!("provider response must be refused");
+            };
+            assert_eq!(
+                status
+                    .metadata()
+                    .get(crate::proxy_status::NAME)
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                format!("dexdo-seller; error={expected}")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_status_2303_invalid_seller_credential_is_configuration_error() {
+        let (result, events) = provider_response(
+            200,
+            vec![],
+            false,
+            vec![("authorization", "invalid\nkey".into())],
+            false,
+        )
+        .await;
+        let status = result.err().unwrap();
+        assert_eq!(
+            status.metadata().get(crate::proxy_status::NAME).unwrap(),
+            "dexdo-seller; error=proxy_configuration_error"
+        );
+        assert!(events.is_empty());
+    }
+
     /// a forwarded header value cannot smuggle another header into the provider request.
     /// The request is refused before any connection is attempted.
     #[tokio::test]
@@ -456,6 +686,10 @@ mod tests {
             credentials: vec![("authorization", "Bearer seller-key".into())],
             request: &request,
             served_model: None,
+            first_output_timeout: std::time::Duration::from_secs(
+                dexdo_core::params::SELLER_PROVIDER_FIRST_OUTPUT_TIMEOUT_SECS.get(),
+            ),
+            response_timeout: dexdo_core::params::UPSTREAM_UNSTREAMED_RESPONSE_TIMEOUT,
         };
         let (tx, _rx) = mpsc::channel(4);
         let status = forward(call, &tx)

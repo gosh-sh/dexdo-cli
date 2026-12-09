@@ -243,6 +243,17 @@ pub(crate) struct SellerArgs {
     /// Already admitted requests finish after budget exhaustion; the seller absorbs excess work.
     #[arg(long, default_value_t = dexdo_core::params::SELLER_MAX_CONCURRENT_REQUESTS_PER_DEAL)]
     pub(crate) max_concurrent_requests_per_deal: std::num::NonZeroU32,
+    /// Seconds from the provider-call start to first streamed text, reasoning, tool call or media.
+    /// Headers and keep-alives do not count. Independent of --provider-non-stream-response-timeout,
+    /// health checks and buyer timeouts;
+    /// buyers cannot extend it. Does not limit the stream after output starts.
+    #[arg(long, value_name = "SECONDS", value_parser = parse_provider_timeout, default_value_t = dexdo_core::params::SELLER_PROVIDER_FIRST_OUTPUT_TIMEOUT_SECS)]
+    pub(crate) provider_stream_first_output_timeout: std::num::NonZeroU64,
+    /// Seconds from the provider-call start through the complete response for stream: false.
+    /// Headers and partial body data do not reset this deadline. Independent of
+    /// --provider-stream-first-output-timeout and health checks; buyers cannot extend it.
+    #[arg(long, value_name = "SECONDS", value_parser = parse_provider_timeout, default_value_t = std::num::NonZeroU64::new(dexdo_core::params::UPSTREAM_UNSTREAMED_RESPONSE_TIMEOUT.as_secs()).unwrap())]
+    pub(crate) provider_non_stream_response_timeout: std::num::NonZeroU64,
     /// Public gateway host:port written to the buyer handover. Defaults to --gateway-listen, and on
     /// a real chain the resulting address must be reachable by a REMOTE buyer: a bind-all
     /// (`0.0.0.0`/`::`), loopback, RFC1918/ULA, link-local or CGNAT address is rejected before any
@@ -1648,6 +1659,17 @@ pub(crate) fn parse_price_shell(raw: &str) -> Result<u128, String> {
     }
     dexdo_core::price_raw_from_shell(shell)
         .ok_or_else(|| format!("price {shell} SHELL per tick is beyond the range of a price"))
+}
+
+/// A positive seller-owned timeout in whole seconds, representable by the platform clock.
+fn parse_provider_timeout(raw: &str) -> Result<std::num::NonZeroU64, String> {
+    let seconds = raw
+        .parse::<std::num::NonZeroU64>()
+        .map_err(|_| "provider timeout must be a positive whole number of seconds")?;
+    std::time::Instant::now()
+        .checked_add(std::time::Duration::from_secs(seconds.get()))
+        .ok_or("provider timeout exceeds the clock range")?;
+    Ok(seconds)
 }
 
 /// Parse a `--activation-timeout` such as `600`, `10m` or `1h`.

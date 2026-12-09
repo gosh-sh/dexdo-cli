@@ -136,3 +136,62 @@ async fn issue_2282_ext_out_http_read_recovers_after_repeated_closed_pool_respon
     assert!(messages.is_empty());
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn issue_2294_chain_time_http_200_closed_pool_recovers_as_a_read_only_query() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        for attempt in 0..3 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            loop {
+                let mut chunk = [0; 4096];
+                let read = socket.read(&mut chunk).await.unwrap();
+                assert_ne!(read, 0);
+                request.extend_from_slice(&chunk[..read]);
+                let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&request[..end]);
+                let length: usize = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse().ok())
+                    })
+                    .unwrap();
+                if request.len() < end + 4 + length {
+                    continue;
+                }
+                assert!(headers.starts_with("POST /graphql "));
+                let query: Value =
+                    serde_json::from_slice(&request[end + 4..end + 4 + length]).unwrap();
+                assert_eq!(
+                    query["query"],
+                    "{ blockchain { blocks(last:1){ edges { node { gen_utime } } } } }"
+                );
+                break;
+            }
+            let body = if attempt < 2 {
+                json!({"data":null,"errors":[{"message":CLOSED_POOL,"path":["blockchain","blocks"]}]})
+            } else {
+                json!({"data":{"blockchain":{"blocks":{"edges":[{"node":{"gen_utime":1_700_000_000_u64}}]}}}})
+            }.to_string();
+            socket.write_all(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+            ).as_bytes()).await.unwrap();
+        }
+    });
+    let http = reqwest::Client::new();
+    let time = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        retry_transient_read(|| fetch_chain_time_secs(&http, &endpoint)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(time, 1_700_000_000);
+    server.await.unwrap();
+}

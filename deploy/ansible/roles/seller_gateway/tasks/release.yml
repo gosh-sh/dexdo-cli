@@ -1,0 +1,108 @@
+---
+- name: Pick the release asset for this host
+  ansible.builtin.set_fact:
+    _sg_os: >-
+      {{ {'Linux': 'linux', 'Darwin': 'macos'}[ansible_facts['system']] | default('') }}
+    _sg_arch: >-
+      {{ {'x86_64': 'x86_64', 'amd64': 'x86_64', 'aarch64': 'aarch64', 'arm64': 'aarch64'}[ansible_facts['architecture']] | default('') }}
+
+- name: Fail on a platform the release does not build for
+  ansible.builtin.fail:
+    msg: >-
+      no dexdo release asset for {{ ansible_facts['system'] }}/{{ ansible_facts['architecture'] }}.
+      The release ships linux and macos on x86_64 and aarch64.
+  when: _sg_os | length == 0 or _sg_arch | length == 0
+
+# `latest` is resolved once and then pinned into _sg_version, so every host in
+# this run gets the same build even if a release lands mid-play.
+- name: Resolve the latest release tag
+  ansible.builtin.uri:
+    url: https://api.github.com/repos/{{ seller_gateway_dexdo_repo_slug }}/releases/latest
+    return_content: true
+  delegate_to: localhost
+  run_once: true
+  register: _sg_latest
+  when: seller_gateway_dexdo_version == 'latest'
+  check_mode: false
+
+- name: Record the version to install
+  ansible.builtin.set_fact:
+    _sg_version: >-
+      {{ (_sg_latest.json.tag_name if seller_gateway_dexdo_version == 'latest'
+          else seller_gateway_dexdo_version) | regex_replace('^v', '') }}
+
+- name: Name the asset and the cache
+  ansible.builtin.set_fact:
+    _sg_asset: dexdo-{{ _sg_version }}-{{ _sg_arch }}-{{ _sg_os }}.tar.gz
+    _sg_cache: "{{ seller_gateway_release_cache | expanduser }}/{{ _sg_version }}"
+
+- name: Create the release cache
+  ansible.builtin.file:
+    path: "{{ _sg_cache }}"
+    state: directory
+    mode: "0755"
+  delegate_to: localhost
+
+# The release's own checksum file, and then the tarball verified against it.
+# get_url fails closed on a mismatch, so a truncated or substituted download
+# never reaches the extract step.
+- name: Fetch SHA256SUMS
+  ansible.builtin.get_url:
+    url: "{{ _sg_release_base }}/SHA256SUMS"
+    dest: "{{ _sg_cache }}/SHA256SUMS"
+    mode: "0644"
+  vars:
+    _sg_release_base: https://github.com/{{ seller_gateway_dexdo_repo_slug }}/releases/download/v{{ _sg_version }}
+  delegate_to: localhost
+  check_mode: false
+
+- name: Read the expected checksum for this asset
+  ansible.builtin.shell:
+    cmd: awk '$2 == "{{ _sg_asset }}" || $2 == "*{{ _sg_asset }}" { print $1; exit }' "{{ _sg_cache }}/SHA256SUMS"
+  delegate_to: localhost
+  register: _sg_sum
+  changed_when: false
+  check_mode: false
+
+- name: Fail when the asset is not in SHA256SUMS
+  ansible.builtin.fail:
+    msg: "{{ _sg_asset }} is not listed in the v{{ _sg_version }} SHA256SUMS"
+  when: _sg_sum.stdout | trim | length == 0
+
+- name: Download the release, verified
+  ansible.builtin.get_url:
+    url: https://github.com/{{ seller_gateway_dexdo_repo_slug }}/releases/download/v{{ _sg_version }}/{{ _sg_asset }}
+    dest: "{{ _sg_cache }}/{{ _sg_asset }}"
+    checksum: sha256:{{ _sg_sum.stdout | trim }}
+    mode: "0644"
+  delegate_to: localhost
+  check_mode: false
+
+- name: Unpack the release
+  ansible.builtin.unarchive:
+    src: "{{ _sg_cache }}/{{ _sg_asset }}"
+    dest: "{{ _sg_cache }}"
+    remote_src: true
+    creates: "{{ _sg_cache }}/dexdo-{{ _sg_version }}-{{ _sg_arch }}-{{ _sg_os }}/dexdo"
+  delegate_to: localhost
+  check_mode: false
+
+- name: Locate the network manifest on the controller
+  when: seller_gateway_manifest_file | length == 0
+  block:
+    - name: Look in the release and the operator's role files
+      ansible.builtin.set_fact:
+        _sg_manifest_release: "{{ query('ansible.builtin.first_found', _sg_candidates) | first | default('') }}"
+      vars:
+        _sg_candidates:
+          files:
+            - "{{ _sg_cache }}/dexdo-{{ _sg_version }}-{{ _sg_arch }}-{{ _sg_os }}/manifest/{{ seller_gateway_network }}.manifest.json"
+            - "{{ role_path }}/files/manifest/{{ seller_gateway_network }}.manifest.json"
+          skip: true
+
+    - name: Require a manifest before uploading the gateway configuration
+      ansible.builtin.assert:
+        that: _sg_manifest_release | length > 0
+        fail_msg: >-
+          No manifest found for {{ seller_gateway_network }}.
+          Set seller_gateway_manifest_file to its readable path on the controller.

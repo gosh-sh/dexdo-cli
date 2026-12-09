@@ -4226,7 +4226,6 @@ pub(super) async fn send_message_routed_checked(
     kind: SubmitKind,
 ) -> Result<Value> {
     let account_id = bare_hex(account_id);
-    let account_id_len = account_id.len();
     let mut item = json!({
         "id": request_id.map_or_else(submit_message_id, str::to_owned),
         "body": boc_base64,
@@ -4275,11 +4274,8 @@ pub(super) async fn send_message_routed_checked(
             if let Some(data) = producer_redirect_data(&resp) {
                 target = producer_redirect_endpoint(endpoint, &data)?;
                 if let Some(thread) = data["thread_id"].as_str() {
-                    if thread.len() != account_id_len
-                        || !thread.bytes().all(|byte| byte.is_ascii_hexdigit())
-                    {
-                        return Err(anyhow!("producer redirect has invalid thread_id"));
-                    }
+                    tvm_client::processing::ThreadIdentifier::try_from(thread.to_owned())
+                        .map_err(|_| anyhow!("producer redirect has invalid thread_id"))?;
                     item["thread_id"] = json!(thread);
                 }
                 continue;
@@ -8011,7 +8007,11 @@ impl RealChainBackend {
         Ok(check)
     }
 
-    async fn seller_note_withdrawn_check(&self, note: &Address) -> Result<ChainDoctorCheck> {
+    async fn seller_note_withdrawn_check(
+        &self,
+        note: &Address,
+        seller_reads: bool,
+    ) -> Result<ChainDoctorCheck> {
         match self.private_note_details(note).await {
             Ok(Some(details)) => Ok(seller_note_withdrawn_check(
                 note,
@@ -8026,6 +8026,7 @@ impl RealChainBackend {
                 message: "seller note returned no PrivateNote.getDetails; it is not active/current enough to prove postSellOffer safety"
                     .to_string(),
             }),
+            Err(e) if seller_reads => Err(crate::ChainError::Transport(format!("{e:#}")).into()),
             Err(e) => Ok(ChainDoctorCheck {
                 name: "seller PrivateNote withdrawn state".to_string(),
                 status: ChainDoctorStatus::Fail,
@@ -8078,13 +8079,42 @@ impl RealChainBackend {
     pub async fn doctor_observing(
         &self,
         market: Option<&MarketManifest>,
-        mut observe: impl FnMut(usize, &ChainDoctorCheck),
+        observe: impl FnMut(usize, &ChainDoctorCheck),
     ) -> Result<ChainDoctorReport> {
+        self.doctor_observing_inner(market, observe, false).await
+    }
+
+    /// Seller startup retains the origin of failed external reads before report rendering.
+    /// A successfully read but invalid generation, pin, or account remains a failed check.
+    pub async fn doctor_for_seller(
+        &self,
+        market: Option<&MarketManifest>,
+    ) -> Result<ChainDoctorReport> {
+        self.doctor_observing_inner(market, |_, _| {}, true).await
+    }
+
+    async fn doctor_observing_inner(
+        &self,
+        market: Option<&MarketManifest>,
+        mut observe: impl FnMut(usize, &ChainDoctorCheck),
+        seller_reads: bool,
+    ) -> Result<ChainDoctorReport> {
+        let read_error = |error: anyhow::Error| {
+            if seller_reads {
+                anyhow::Error::new(crate::ChainError::Transport(format!("{error:#}")))
+            } else {
+                error
+            }
+        };
         let mut checks = Vec::new();
-        self.liveness().await?;
+        self.liveness().await.map_err(read_error)?;
         record_doctor_check(&mut checks, &mut observe, self.endpoint_reachable_check());
         let (local_unix, chain_unix) = clock_skew_sample_from_one_attempt(
-            || fetch_chain_time_secs(&self.http, self.client.endpoint()),
+            || async {
+                fetch_chain_time_secs(&self.http, self.client.endpoint())
+                    .await
+                    .map_err(read_error)
+            },
             local_unix_secs,
         )
         .await?;
@@ -8101,7 +8131,8 @@ impl RealChainBackend {
             &mut checks,
             &mut observe,
             self.generation_check(&superroot, pins.superroot, superroot_generation_check)
-                .await?,
+                .await
+                .map_err(read_error)?,
         );
 
         if self.deployed.dapp_config.trim().is_empty() {
@@ -8115,7 +8146,10 @@ impl RealChainBackend {
             );
         } else {
             let dapp_config = Address::parse(&self.deployed.dapp_config)?;
-            let (dapp_active, _) = self.account_active_code_hash(&dapp_config, false).await?;
+            let (dapp_active, _) = self
+                .account_active_code_hash(&dapp_config, false)
+                .await
+                .map_err(read_error)?;
             record_doctor_check(
                 &mut checks,
                 &mut observe,
@@ -8128,14 +8162,16 @@ impl RealChainBackend {
             &mut checks,
             &mut observe,
             self.generation_check(&rootpn, pins.rootpn, rootpn_generation_check)
-                .await?,
+                .await
+                .map_err(read_error)?,
         );
         let rootoracle = Address::parse(ROOTORACLE_ADDR)?;
         record_doctor_check(
             &mut checks,
             &mut observe,
             self.generation_check(&rootoracle, pins.rootoracle, rootoracle_generation_check)
-                .await?,
+                .await
+                .map_err(read_error)?,
         );
 
         // SAME RULE AS THE DEAL-CODE CHECK BELOW: a check that cannot be evaluated FAILS, it does
@@ -8159,6 +8195,7 @@ impl RealChainBackend {
                 &mut observe,
                 private_note_pin_check(pins.private_note, &details),
             ),
+            Err(error) if seller_reads => return Err(read_error(error)),
             other => {
                 let reason = match other {
                     Ok(None) => "the account is not active".to_string(),
@@ -8198,7 +8235,7 @@ impl RealChainBackend {
         // nothing else), so this reads the storage field off the account and hashes the cell. That is
         // the whole reason the check is here rather than one line beside the others.
         let deal_code_check = match pins.token_contract_code {
-            Some(expected) => self.root_pn_deal_code_check(&rootpn, expected).await?,
+            Some(expected) => self.root_pn_deal_code_check(&rootpn, expected).await.map_err(read_error)?,
             // A generation whose RootPN has no such field: 4.0.35 and earlier deployed the deal
             // off-chain, so there was never anything to install.
             None => skipped_check(
@@ -8219,14 +8256,15 @@ impl RealChainBackend {
                     SUPERROOT_PINNED_RM_CODE_HASH,
                     false,
                 )
-                .await?,
+                .await
+                .map_err(read_error)?,
             );
             let ob = Address::parse(&market.inference_order_book)?;
             let order_book_check = match pins.inference_orderbook {
-                Some(expected) => {
-                    self.generation_check(&ob, expected, inference_orderbook_generation_check)
-                        .await?
-                }
+                Some(expected) => self
+                    .generation_check(&ob, expected, inference_orderbook_generation_check)
+                    .await
+                    .map_err(read_error)?,
                 // A book is deployed per model, so on a freshly brought-up network there is none of
                 // this generation to have read. Skipping says that; comparing against a neighbouring
                 // chain's book, or against the vendored image, would not.
@@ -8245,17 +8283,24 @@ impl RealChainBackend {
                     &tc,
                     ROOTMODEL_PINNED_TC_CODE_HASH,
                 )
-                .await?,
+                .await
+                .map_err(read_error)?,
             );
             let mut token_contract_state = active_check(
                 "market TokenContract state",
                 &tc,
-                self.token_contract_state(&tc).await?.is_some(),
+                self.token_contract_state(&tc)
+                    .await
+                    .map_err(read_error)?
+                    .is_some(),
             );
             token_contract_state.address = Some(display_token_contract(&tc));
             record_doctor_check(&mut checks, &mut observe, token_contract_state);
             let seller_note = Address::parse(&market.seller_note)?;
-            let seller_note_check = self.seller_note_withdrawn_check(&seller_note).await?;
+            let seller_note_check = self
+                .seller_note_withdrawn_check(&seller_note, seller_reads)
+                .await
+                .map_err(read_error)?;
             record_doctor_check(&mut checks, &mut observe, seller_note_check);
         } else {
             for check in [
@@ -8295,8 +8340,10 @@ impl RealChainBackend {
             ("RootPN", &rootpn, ROOTPN_ABI),
             ("RootOracle", &rootoracle, ROOTORACLE_ABI),
         ] {
-            if let Ok(Some(v)) = self.version_of(address, abi).await {
-                versions.push((label.to_string(), v));
+            match self.version_of(address, abi).await {
+                Ok(Some(v)) => versions.push((label.to_string(), v)),
+                Err(error) if seller_reads => return Err(read_error(error)),
+                _ => {}
             }
         }
         for check in self.deployed.validate(&versions) {
@@ -8666,7 +8713,8 @@ impl RealChainBackend {
     ) -> Result<bool> {
         if self
             .token_contract_deal_snapshot(token_contract)
-            .await?
+            .await
+            .map_err(|error| crate::ChainError::Transport(format!("{error:#}")))?
             .is_none()
         {
             return Ok(false);
@@ -8674,19 +8722,23 @@ impl RealChainBackend {
         let display = display_token_contract(token_contract);
         let deal_terms = self
             .token_contract_deal_terms(token_contract)
-            .await?
+            .await
+            .map_err(|error| crate::ChainError::Transport(format!("{error:#}")))?
             .ok_or_else(|| anyhow!("active TokenContract {display} exposes no getDeal data"))?;
         let model_name = self
             .token_contract_model_name(token_contract)
-            .await?
+            .await
+            .map_err(|error| crate::ChainError::Transport(format!("{error:#}")))?
             .ok_or_else(|| anyhow!("active TokenContract {display} exposes no model name"))?;
         let model_hash = self
             .token_contract_model_hash(token_contract)
-            .await?
+            .await
+            .map_err(|error| crate::ChainError::Transport(format!("{error:#}")))?
             .ok_or_else(|| anyhow!("active TokenContract {display} exposes no model hash"))?;
         let seller_note = self
             .token_contract_seller_note(token_contract)
-            .await?
+            .await
+            .map_err(|error| crate::ChainError::Transport(format!("{error:#}")))?
             .ok_or_else(|| anyhow!("active TokenContract {display} exposes no seller note"))?;
         expected.ensure_live_identity(deal_terms, &model_name, &model_hash, &seller_note)?;
         Ok(true)
@@ -10406,13 +10458,22 @@ impl RealChainBackend {
     /// Spendable SHELL recorded by the note contract. Physical account ECC[2] is deployment gas,
     /// not order or seller-bond money on 4.0.33.
     pub async fn private_note_shell_balance(&self, note: &Address) -> Result<u128> {
+        let details = self.private_note_details(note).await?;
+        self.private_note_shell_balance_from_details(note, details.as_ref())
+    }
+
+    pub(crate) fn private_note_shell_balance_from_details(
+        &self,
+        note: &Address,
+        details: Option<&Value>,
+    ) -> Result<u128> {
         let display_note = display_dexdo_address(note);
-        let details = self.private_note_details(note).await?.ok_or_else(|| {
+        let details = details.ok_or_else(|| {
             anyhow!(
                 "PrivateNote {display_note} getDetails returned no data; spendable balance is unknown"
             )
         })?;
-        private_note_balance_currency(&details, crate::params::SHELL_CURRENCY_ID)
+        private_note_balance_currency(details, crate::params::SHELL_CURRENCY_ID)
             .with_context(|| format!("PrivateNote {display_note} spendable SHELL balance"))
     }
 
@@ -11233,14 +11294,23 @@ impl RealChainBackend {
     /// `_hasWithdrawn=true`; after that `PrivateNote.postSellOffer` is permanently blocked by
     /// `ERR_INVALID_STATE` 151. Keep that semantics and fail before any seller write.
     pub async fn assert_note_can_post_sell_offer(&self, note: &Address) -> Result<()> {
-        let details = self.private_note_details(note).await?.ok_or_else(|| {
+        let details = self.private_note_details(note).await?;
+        self.assert_note_details_can_post_sell_offer(note, details.as_ref())
+    }
+
+    pub(crate) fn assert_note_details_can_post_sell_offer(
+        &self,
+        note: &Address,
+        details: Option<&serde_json::Value>,
+    ) -> Result<()> {
+        let details = details.ok_or_else(|| {
             anyhow!(
                 "seller post_offer aborted: note {} returned no PrivateNote.getDetails; cannot read \
                  hasWithdrawn before postSellOffer. Re-mint/deploy a fresh note against the current contracts.",
                 display_dexdo_address(note)
             )
         })?;
-        let withdrawn = details_has_withdrawn(&details).ok_or_else(|| {
+        let withdrawn = details_has_withdrawn(details).ok_or_else(|| {
             anyhow!(
                 "seller post_offer aborted: PrivateNote.getDetails for note {} has no hasWithdrawn field; \
                  refusing to submit postSellOffer without proving the note is not withdrawn",
@@ -13813,7 +13883,15 @@ impl RealChainBackend {
     /// instead of letting provision fail opaquely downstream.
     pub async fn assert_seller_note_current(&self, note: &Address) -> Result<()> {
         let account = self.client.get_system_account_retrying(note).await?;
-        seller_note_account_current(self.private_note_pin()?, note, account.as_ref())
+        self.assert_seller_note_account_current(note, account.as_ref())
+    }
+
+    pub(crate) fn assert_seller_note_account_current(
+        &self,
+        note: &Address,
+        account: Option<&Account>,
+    ) -> Result<()> {
+        seller_note_account_current(self.private_note_pin()?, note, account)
     }
 
     /// Validate the account snapshot read by `dexdo note balance`.

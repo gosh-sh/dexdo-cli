@@ -1,0 +1,52 @@
+{{ ansible_managed | comment }}
+# Rendered by ansible/roles/seller_gateway. Do not edit on the box.
+#
+# Runs `server.sh run` -- the FOREGROUND verb, written for exactly this case:
+# no setsid, no pidfile, the process manager owns the process. `server.sh
+# start` would be wrong here: it would fork a second one behind systemd's back.
+
+[Unit]
+Description=dexdo seller gateway ({{ seller_gateway_frame_model }})
+Documentation=file://{{ seller_gateway_dir }}/server.sh
+After=network-online.target
+Wants=network-online.target
+# The chain endpoint answers 503 from time to time and the pool exits on it.
+# Without a burst limit systemd would restart in a tight loop for as long as
+# the outage lasts, and the log would be the restarts rather than the cause.
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory={{ seller_gateway_dir }}
+ExecStart={{ seller_gateway_dir }}/server.sh run
+
+# Pulling the offer off the book is a SEPARATE call, and it has to happen
+# while the seller is still alive and able to serve a sudden match.
+#
+# The signal alone does not do it. Verified against the live network on
+# 2026-08-27 and recorded in the supervisord config next to this file: on
+# SIGINT there are no seller_cancel_submit / seller_cancel_terminal events in
+# the log, and the order keeps resting until its own deadline. The seller
+# re-posts hourly, so a stale ask can live for up to an hour -- and all that
+# time a buyer can match against it and reach a dead gateway.
+#
+# systemd runs ExecStop first and only then signals what is left, which is
+# exactly the order `server.sh stop` uses.
+ExecStop={{ seller_gateway_dir }}/server.sh cancel
+
+# SIGINT, not the default SIGTERM: the signal is handled, and the process
+# exits with {"event":"stopping","reason":"signal"} instead of dying where it
+# stands. 90s is the cancel plus its confirmation from the chain.
+KillSignal=SIGINT
+TimeoutStopSec=90
+
+Restart=on-failure
+RestartSec=10
+
+# One log file, the same one server.sh tails and `wait_ready` greps.
+StandardOutput=append:{{ seller_gateway_dir }}/logs/seller.log
+StandardError=append:{{ seller_gateway_dir }}/logs/seller.log
+
+[Install]
+WantedBy=multi-user.target

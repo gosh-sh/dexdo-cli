@@ -138,3 +138,39 @@ async fn live_issue_2192_registry_snapshot() {
     assert!(count > 0, "the live registry must be populated");
     println!("live registry snapshot read successfully; declared model count={count}");
 }
+
+#[tokio::test]
+async fn issue_2299_seller_registry_recovers_before_caching() {
+    let (_dir, reader, count, task) = reader_with_replies(vec![
+        (403, json!({"error":"BAD_TOKEN"})),
+        (400, json!({"error":"NOT_BLOCK_PRODUCER"})),
+        (
+            200,
+            json!({"data":{"blockchain":{"account":{"info":{
+                "acc_type_name":"Active", "balance":"0x0", "balance_other":[], "boc":"fixture-boc"
+            }}}}}),
+        ),
+    ])
+    .await;
+    reader.read_seller_account_once().await.unwrap();
+    assert_eq!(reader.account_boc().await.unwrap(), "fixture-boc");
+    task.await.unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn issue_2299_seller_registry_successful_absence_still_refuses() {
+    let (_dir, reader, count, task) = reader_with_replies(vec![(
+        200,
+        json!({"data":{"blockchain":{"account":{"info":null}}}}),
+    )])
+    .await;
+    assert!(reader
+        .read_seller_account_once()
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("no ModelRegistry"));
+    task.await.unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}

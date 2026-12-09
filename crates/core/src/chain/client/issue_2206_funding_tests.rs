@@ -204,8 +204,8 @@ async fn seller_funding_routes_embedded_producer_refusal(code: &str, exit_code: 
     let producer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let final_producer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", edge.local_addr().unwrap());
-    let first_thread = "d".repeat(64);
-    let final_thread = "e".repeat(64);
+    let first_thread = tvm_client::processing::ThreadIdentifier::from([0xdd; 34]).to_string();
+    let final_thread = tvm_client::processing::ThreadIdentifier::from([0xee; 34]).to_string();
     let mut direct = issue_2030_wrong_producer(&producer.local_addr().unwrap().to_string());
     direct["error"]["data"]["thread_id"] = json!(first_thread);
     let mut inner = issue_2030_wrong_producer(&final_producer.local_addr().unwrap().to_string());

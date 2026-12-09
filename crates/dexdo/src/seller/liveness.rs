@@ -281,12 +281,7 @@ pub enum SellerStartupOutcome {
 
 fn offer_post_stop_reason(error: &anyhow::Error) -> RestingStopReason {
     let detail = format!("seller offer post or confirmation failed: {error:#}");
-    if error.chain().any(|cause| {
-        matches!(
-            cause.downcast_ref::<dexdo_core::ChainError>(),
-            Some(dexdo_core::ChainError::Transport(_) | dexdo_core::ChainError::AmbiguousSubmit(_))
-        )
-    }) {
+    if super::recoverable_seller_read(error) {
         RestingStopReason::OfferPost(detail)
     } else {
         RestingStopReason::Watcher(detail)
@@ -924,6 +919,7 @@ fn trace_offer_expiry_read_failure(
     elapsed_since_last_successful_read: Duration,
     attempt_total: u64,
 ) {
+    crate::telemetry::seller_external_call_failed(&identity.token_contract, "expiry_read", &error);
     let elapsed_since_last_successful_read_ms =
         u64::try_from(elapsed_since_last_successful_read.as_millis()).unwrap_or(u64::MAX);
     if consecutive_failures == 1 {
@@ -1007,16 +1003,45 @@ async fn reap_expired_offer(
     let mut last = match tokio::time::timeout_at(deadline, reap_state(chain, cfg, identity)).await {
         Ok(Ok(Ok(decision))) => return decision,
         Ok(Ok(Err(pending))) => pending,
-        Ok(Err(error)) => format!("read_failed: {error}"),
-        Err(_) => "read_failed: timeout".to_string(),
+        Ok(Err(error)) => {
+            crate::telemetry::seller_external_call_failed(
+                &identity.token_contract,
+                "expiry_read",
+                &error,
+            );
+            return RelistDecision::Unproven {
+                known_result: format!("read_failed: {error}"),
+            };
+        }
+        Err(error) => {
+            crate::telemetry::seller_external_call_failed(
+                &identity.token_contract,
+                "expiry_read",
+                &error,
+            );
+            return RelistDecision::Unproven {
+                known_result: "read_failed: timeout".into(),
+            };
+        }
     };
     if tokio::time::Instant::now() < deadline {
         expiry_submit = "pending".to_string();
         let result = tokio::time::timeout_at(deadline, async {
             // A missing submit response must not hide a removal that is already readable. Keep
             // exactly one submit in flight while the existing authoritative gate keeps polling.
-            let submit =
-                chain.expire_resting_sell_order(&identity.token_contract, identity.order_id);
+            let submit = async {
+                // A previous attempt can have removed the order while its latch is still posted.
+                // Only an authoritative exact-row read permits another expiry submission.
+                match chain.raw_resting_sell_orders_for_tc(&identity.token_contract).await {
+                    Ok(rows) if rows.iter().any(|row| row.order_id == identity.order_id) =>
+                        Some(chain.expire_resting_sell_order(&identity.token_contract, identity.order_id).await),
+                    Ok(_) => None,
+                    Err(error) => {
+                        crate::telemetry::seller_external_call_failed(&identity.token_contract, "expiry_read", &error);
+                        None
+                    },
+                }
+            };
             let confirmation = async {
                 loop {
                     let wake_at =
@@ -1028,7 +1053,10 @@ async fn reap_expired_offer(
                     match reap_state(chain, cfg, identity).await {
                         Ok(Ok(decision)) => return decision,
                         Ok(Err(pending)) => last = pending,
-                        Err(error) => last = format!("read_failed: {error}"),
+                        Err(error) => {
+                            crate::telemetry::seller_external_call_failed(&identity.token_contract, "expiry_read", &error);
+                            last = format!("read_failed: {error}");
+                        },
                     }
                 }
             };
@@ -1037,15 +1065,24 @@ async fn reap_expired_offer(
                 decision = &mut confirmation => decision,
                 result = &mut submit => {
                     expiry_submit = match result {
-                        Ok(()) => "submitted".to_string(),
-                        Err(error) => format!("failed: {error}"),
+                        Some(Ok(())) => "submitted".to_string(),
+                        Some(Err(error)) => {
+                            crate::telemetry::seller_external_call_failed(&identity.token_contract, "expire", &error);
+                            format!("failed: {error}")
+                        },
+                        None => "not_submitted".to_string(),
                     };
                     confirmation.await
                 }
             }
         })
         .await;
-        if result.is_err() {
+        if let Err(error) = &result {
+            crate::telemetry::seller_external_call_failed(
+                &identity.token_contract,
+                "expiry_confirmation",
+                error,
+            );
             if expiry_submit == "pending" {
                 expiry_submit = "timeout".to_string();
             }
@@ -1221,8 +1258,22 @@ async fn confirm_removed_offer(
             match tokio::time::timeout_at(deadline, reap_state(chain, cfg, identity)).await {
                 Ok(Ok(Ok(decision))) => return decision,
                 Ok(Ok(Err(pending))) => pending,
-                Ok(Err(error)) => format!("authoritative_read=failed: {error}"),
-                Err(_) => "authoritative_read=timeout".to_string(),
+                Ok(Err(error)) => {
+                    crate::telemetry::seller_external_call_failed(
+                        &identity.token_contract,
+                        "expiry_read",
+                        &error,
+                    );
+                    format!("authoritative_read=failed: {error}")
+                }
+                Err(error) => {
+                    crate::telemetry::seller_external_call_failed(
+                        &identity.token_contract,
+                        "expiry_confirmation",
+                        &error,
+                    );
+                    "authoritative_read=timeout".to_string()
+                }
             };
         if tokio::time::Instant::now() >= deadline {
             return RelistDecision::Unproven { known_result };
@@ -2016,15 +2067,40 @@ where
     // last point where the refusal is unambiguous -- once a post has been attempted the outcome has to
     // be reconciled against the real book, whereas here nothing was submitted and there is nothing to
     // reconcile, so the shortfall reaches the operator as the error itself.
-    chain
-        .assert_note_covers_seller_bond(&cfg.token_contract)
-        .await?;
+    tokio::pin!(shutdown);
+    let note_shutdown = tokio::select! {
+        biased;
+        result = super::retry_seller_note_check(&cfg.token_contract, || chain.assert_note_covers_seller_bond(&cfg.token_contract)) => { result?; false },
+        _ = &mut shutdown => true,
+    };
+    if note_shutdown {
+        if let Some(identity) = existing_identity {
+            return stop_exact_offer(
+                seller,
+                chain,
+                cfg,
+                identity,
+                RestingStopReason::Shutdown,
+                tokio::time::Instant::now() + timing.cycle_timeout,
+                timing,
+            )
+            .await;
+        }
+        if timing.abort_gateway_on_stop {
+            seller.server_task.abort();
+        }
+        return Ok(SellerStartupOutcome::Stopped {
+            identity: None,
+            reason: RestingStopReason::Shutdown,
+            disposition: CancellationDisposition::AlreadyAbsent,
+        });
+    }
+
     let readiness_deadline = tokio::time::Instant::now() + timing.cycle_timeout;
     let readiness = startup_readiness_with_retries(seller, cfg, existing_identity, timing);
     let gateway_stopped = wait_for_gateway_task_stop(seller);
     tokio::pin!(readiness);
     tokio::pin!(gateway_stopped);
-    tokio::pin!(shutdown);
 
     let readiness_stop = tokio::select! {
         biased;
@@ -2150,6 +2226,7 @@ where
                 }
                 Ok(startup) => Ok(SellerStartupOutcome::Ready(startup)),
                 Err(error) => {
+                    crate::telemetry::seller_external_call_failed(&cfg.token_contract, "post_offer", &error);
                     let reason = offer_post_stop_reason(&error);
                     if chain.has_pending_sell_offer(&cfg.token_contract).await.unwrap_or(true) {
                         // The deal's watcher reconciles the signed message or adopts a late SELL.
@@ -2285,7 +2362,23 @@ where
                 timing.health_timeout,
                 inspect_seller_offer(chain, cfg, Some(expected_owner)),
             )
-            .await??;
+            .await
+            .inspect_err(|error| {
+                crate::telemetry::seller_external_call_failed(
+                    &cfg.token_contract,
+                    "pending_offer_read",
+                    error,
+                )
+            })?
+            .inspect_err(|error| {
+                if super::recoverable_seller_read(error) {
+                    crate::telemetry::seller_external_call_failed(
+                        &cfg.token_contract,
+                        "pending_offer_read",
+                        error,
+                    );
+                }
+            })?;
             let identity = match inspection {
                 SellerOfferInspection::Funded => {
                     return Ok(SellerStartupOutcome::Ready(
@@ -2560,10 +2653,6 @@ where
                             }
                         }
                         Some(Err(error)) => {
-                            if error.downcast_ref::<dexdo_core::ChainError>().is_some_and(|error|
-                                !matches!(error, dexdo_core::ChainError::Transport(_))) {
-                                return Err(error);
-                            }
                             consecutive_expiry_read_failures =
                                 consecutive_expiry_read_failures.saturating_add(1);
                             trace_offer_expiry_read_failure(
@@ -2862,30 +2951,28 @@ where
                 });
             }
             RelistDecision::Unproven { known_result } => {
-                if recovering_offer {
-                    pending_stop = Some(RestingSellerOutcome::Stopped {
-                        reason,
-                        disposition: CancellationDisposition::UnknownFailure { known_result },
-                    });
-                    continue;
+                crate::telemetry::offer_event(&identity.token_contract, "recovering");
+                tracing::warn!(token_contract = %display_token_contract(&identity.token_contract), %known_result,
+                    "expired SELL cleanup remains unproven; retaining its exact order");
+                tokio::select! {
+                    biased;
+                    _ = shutdown.as_mut() => {
+                        let disposition = cancel_and_confirm_before(chain, &cfg, identity,
+                            tokio::time::Instant::now() + timing.cycle_timeout,
+                            timing.cycle_timeout, timing.cancel_poll).await;
+                        if let CancellationDisposition::AlreadyMatched(matched) = disposition {
+                            return Ok(RestingSellerOutcome::Matched(matched));
+                        }
+                        if timing.abort_gateway_on_stop && disposition.proven_unmatchable() { seller.server_task.abort(); }
+                        return Ok(RestingSellerOutcome::Stopped { reason: RestingStopReason::Shutdown, disposition });
+                    },
+                    _ = tokio::time::sleep(timing.recovery_backoff) => {},
                 }
-                tracing::error!(
-                    event = "seller_offer_relist_terminal",
-                    timestamp = unix_timestamp(),
-                    owner_note = %display_dexdo_address(&identity.owner_note),
-                    token_contract = %display_token_contract(&identity.token_contract),
-                    order_id = identity.order_id,
-                    disposition = "unknown_failure",
-                    previous_deadline = expired.map(|expiry| expiry.deadline),
-                    previous_disposition = expired.as_ref().map(RestingOfferExpiry::disposition),
-                    previous_deadline_status = expired.as_ref().map(RestingOfferExpiry::deadline_status),
-                    known_result = %known_result,
-                    "offer removal has no terminal authoritative fact; refusing to relist"
-                );
-                return Ok(RestingSellerOutcome::Stopped {
+                pending_stop = Some(RestingSellerOutcome::Stopped {
                     reason,
                     disposition: CancellationDisposition::UnknownFailure { known_result },
                 });
+                continue;
             }
         };
 
@@ -3123,8 +3210,22 @@ async fn successor_absolute_deadline(
                     )
                 }
             },
-            Ok(Err(error)) => last = format!("authoritative_read=failed: {error}"),
-            Err(_) => last = "authoritative_read=timeout".to_string(),
+            Ok(Err(error)) => {
+                crate::telemetry::seller_external_call_failed(
+                    &identity.token_contract,
+                    "successor_deadline",
+                    &error,
+                );
+                last = format!("authoritative_read=failed: {error}");
+            }
+            Err(error) => {
+                crate::telemetry::seller_external_call_failed(
+                    &identity.token_contract,
+                    "successor_deadline",
+                    &error,
+                );
+                last = "authoritative_read=timeout".to_string();
+            }
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(format!(
@@ -3215,6 +3316,11 @@ fn canonical_timing(
         abort_gateway_on_stop,
         advertise_probe,
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn exercise_pending_and_successor_metrics() {
+    tests::exercise_pending_and_successor_metrics().await;
 }
 
 #[cfg(test)]
@@ -3811,6 +3917,7 @@ mod tests {
             frame_model: "vendor--exact--v1".to_string(),
             api_key_env: "PATH".to_string(),
             identity_aliases: Vec::new(),
+            ..Default::default()
         })
     }
 
@@ -4377,6 +4484,11 @@ mod tests {
         assert!(
             rendered.contains("(stage: handshake_timeout)"),
             "the probe did not TIME OUT -- this row does not cover the fault it names: {rendered}"
+        );
+        let error = outcome.unwrap_err();
+        assert!(
+            !super::super::recoverable_seller_read(&error),
+            "a readiness refusal must not restart admission as a storage read: {error:#}"
         );
     }
 
@@ -5640,6 +5752,7 @@ mod tests {
         latch_release_after_reads: u64,
         latch_reads: AtomicU64,
         expire_fails: bool,
+        expire_failures: AtomicU64,
         expiry_reply_pending: bool,
         expiry_duplicate: bool,
         reap_read_errors: AtomicU64,
@@ -5713,6 +5826,7 @@ mod tests {
                 latch_release_after_reads: 0,
                 latch_reads: AtomicU64::new(0),
                 expire_fails: false,
+                expire_failures: AtomicU64::new(0),
                 expiry_reply_pending: false,
                 expiry_duplicate: false,
                 reap_read_errors: AtomicU64::new(0),
@@ -5994,6 +6108,13 @@ mod tests {
         ) -> Result<(), ChainError> {
             self.expire_calls.lock().unwrap().push(order_id);
             self.reaped.notify_waiters();
+            if self
+                .expire_failures
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(ChainError::Contract("NOT_BLOCK_PRODUCER".into()));
+            }
             if self.expire_fails {
                 return Err(ChainError::Transport("response lost after submit".into()));
             }
@@ -6277,6 +6398,120 @@ mod tests {
         .expect("supervision must return an outcome rather than an error")
     }
 
+    pub(super) async fn exercise_pending_and_successor_metrics() {
+        let owner = address('e');
+        // Parallel liveness tests share the provider's TC-to-model map. Give this fixture its own
+        // address so their readiness checks cannot replace its model label.
+        let tc = format!(
+            "0:{}",
+            dexdo_core::model_hash_for("telemetry-pending-successor-2299").trim_start_matches("0x")
+        );
+        let seller = relist_seller().await;
+        let backend = RelistBackend::new(&tc, &owner, 8);
+        let cfg = relist_cfg(&backend, &seller, 8);
+        crate::telemetry::register(&tc, "telemetry-pending-successor-2299");
+        backend.state.lock().unwrap().funded = true;
+        *backend.matched.lock().unwrap() = Some(sample_match(&tc));
+        backend.read_outage.store(true, Ordering::SeqCst);
+        let timing = relist_timing();
+        let recover = async {
+            while backend.failed_reads.load(Ordering::SeqCst) < 2 {
+                tokio::task::yield_now().await;
+            }
+            backend.read_outage.store(false, Ordering::SeqCst);
+        };
+        let (result, ()) = tokio::join!(
+            prepare_pending_offer_with_timing(
+                &seller,
+                &backend,
+                &cfg,
+                &owner,
+                None,
+                std::future::pending(),
+                timing
+            ),
+            recover
+        );
+        assert!(matches!(
+            result.unwrap(),
+            SellerStartupOutcome::Ready(SellerOfferStartup::ResumedFunded)
+        ));
+        assert_eq!(backend.failed_reads.load(Ordering::SeqCst), 2);
+        // A second successful call must not increment the error series.
+        prepare_pending_offer_with_timing(
+            &seller,
+            &backend,
+            &cfg,
+            &owner,
+            None,
+            std::future::pending(),
+            timing,
+        )
+        .await
+        .unwrap();
+        backend.read_outage.store(true, Ordering::SeqCst);
+        let identity = identity(&owner, &tc, backend.resting_order_id().unwrap());
+        let recover = async {
+            while backend.failed_reads.load(Ordering::SeqCst) < 4 {
+                tokio::task::yield_now().await;
+            }
+            backend.read_outage.store(false, Ordering::SeqCst);
+        };
+        let (deadline, ()) = tokio::join!(
+            successor_absolute_deadline(
+                &backend,
+                &identity,
+                tokio::time::Instant::now() + timing.cycle_timeout,
+                timing.cancel_poll
+            ),
+            recover
+        );
+        let expected = backend.rows.lock().unwrap()[0].deadline;
+        assert_eq!(deadline.unwrap(), expected);
+        assert_eq!(backend.failed_reads.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            successor_absolute_deadline(
+                &backend,
+                &identity,
+                tokio::time::Instant::now() + timing.cycle_timeout,
+                timing.cancel_poll
+            )
+            .await
+            .unwrap(),
+            expected
+        );
+        backend.rows.lock().unwrap().clear();
+        let absent = successor_absolute_deadline(
+            &backend,
+            &identity,
+            tokio::time::Instant::now() + timing.cancel_poll * 2,
+            timing.cancel_poll,
+        )
+        .await
+        .unwrap_err();
+        assert!(absent.contains("absent from the book"));
+        // A successful but ambiguous book is local validation, not an external-call failure.
+        *backend.matched.lock().unwrap() = None;
+        backend.rest_offer(unix_timestamp() + 1, 8);
+        backend.rest_offer(unix_timestamp() + 1, 8);
+        assert!(tokio::time::timeout(
+            timing.recovery_backoff / 2,
+            prepare_pending_offer_with_timing(
+                &seller,
+                &backend,
+                &cfg,
+                &owner,
+                None,
+                std::future::pending(),
+                timing
+            )
+        )
+        .await
+        .is_err());
+        assert_eq!(backend.failed_reads.load(Ordering::SeqCst), 4);
+        seller.server_task.abort();
+    }
+
     fn relist_cfg(backend: &RelistBackend, seller: &RunningSeller, ticks: u64) -> SellerConfig {
         let mut cfg = cfg_for_seller(&backend.token_contract, seller);
         cfg.price_per_tick = 1000;
@@ -6391,6 +6626,35 @@ mod tests {
                 "{test_name} announced a relist without an accepted successor: {output}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn issue_2299_rejected_expiry_recovers_to_exactly_one_successor() {
+        let owner = address('e');
+        let tc = address('f');
+        let backend = RelistBackend::new(&tc, &owner, 1024);
+        backend.expire_failures.store(2, Ordering::SeqCst);
+        let order_id = backend.resting_order_id().unwrap();
+        let seller = relist_seller().await;
+        let outcome = run_relist(
+            &seller,
+            &backend,
+            &identity(&owner, &tc, order_id),
+            backend.successor_observed.notified(),
+            relist_cfg(&backend, &seller, 1024),
+        )
+        .await;
+        assert!(matches!(
+            outcome,
+            RestingSellerOutcome::Stopped {
+                reason: RestingStopReason::Shutdown,
+                ..
+            }
+        ));
+        assert_eq!(backend.expire_calls(), vec![order_id; 3]);
+        assert_eq!(backend.posts.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.max_rows_seen.load(Ordering::SeqCst), 1);
+        seller.server_task.abort();
     }
 
     /// E2E-SELL-10 /, the whole money path: deadline -> `expireOrder(exact id)` -> the deal's
@@ -6578,33 +6842,36 @@ mod tests {
             &seller,
             &backend,
             &identity(&owner, &tc, expired_order_id),
-            std::future::pending(),
+            async {
+                while backend.expire_calls().len() < 2 {
+                    tokio::time::sleep(relist_timing().reap_poll).await;
+                }
+                assert_eq!(backend.posts.load(Ordering::SeqCst), 0);
+                assert_eq!(backend.live_rows().len(), 1);
+            },
             cfg,
         )
         .await;
 
-        match outcome {
-            RestingSellerOutcome::Stopped {
-                reason: RestingStopReason::Expired(_),
-                disposition: CancellationDisposition::UnknownFailure { known_result },
-            } => {
-                assert!(
-                    known_result.contains("still_in_book") && known_result.contains("dexdo orders"),
-                    "the terminal diagnostic names the unproven fact and one operator action: \
-                     {known_result}"
-                );
-            }
-            other => panic!("an unproven reap must fail closed, got {other:?}"),
-        }
+        assert!(
+            matches!(
+                outcome,
+                RestingSellerOutcome::Stopped {
+                    reason: RestingStopReason::Shutdown,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
         assert_eq!(
             backend.posts.load(Ordering::SeqCst),
             0,
             "nothing was posted while the expired order was still in the book"
         );
         assert_eq!(
-            backend.live_rows().len(),
+            backend.max_rows_seen.load(Ordering::SeqCst),
             1,
-            "the book still holds the one expired row and no successor beside it"
+            "no successor may coexist with the unresolved expired row"
         );
         seller.server_task.abort();
     }
@@ -6885,7 +7152,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn issue_2089_known_match_retries_neither_invalid_data_nor_unobserved_misses() {
+    async fn issue_2089_known_match_retries_external_errors_but_refuses_invalid_fills() {
         let owner = address('e');
         let tc = address('f');
         let price = u64::try_from(dexdo_core::PRICE_STEP).unwrap();
@@ -6933,13 +7200,15 @@ mod tests {
                 }
             })
             .await
-            .expect("deterministic invalid data is not a retry permission")
-            .unwrap_err();
-            assert!(result.to_string().contains(diagnostic), "{result:#}");
-            assert_eq!(
-                backend.match_reads.load(Ordering::SeqCst),
-                u64::from(filled_ticks <= 8)
-            );
+            .expect("read recovery and successful local validation stay bounded in the fixture");
+            if filled_ticks > 8 {
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains(diagnostic), "{error:#}");
+                assert_eq!(backend.match_reads.load(Ordering::SeqCst), 0);
+            } else {
+                assert_eq!(result.unwrap().token_contract, tc);
+                assert_eq!(backend.match_reads.load(Ordering::SeqCst), 2);
+            }
             assert_eq!(backend.posts.load(Ordering::SeqCst), 0);
         }
         seller.server_task.abort();
@@ -7205,25 +7474,31 @@ mod tests {
             &seller,
             &backend,
             &identity(&owner, &tc, expired_order_id),
-            std::future::pending(),
+            async {
+                while backend.expire_calls().len() < 2 {
+                    tokio::time::sleep(relist_timing().reap_poll).await;
+                }
+                assert_eq!(backend.posts.load(Ordering::SeqCst), 0);
+                assert_eq!(backend.live_rows().len(), 1);
+            },
             cfg,
         )
         .await;
 
-        match outcome {
-            RestingSellerOutcome::Stopped {
-                reason: RestingStopReason::Expired(_),
-                disposition: CancellationDisposition::UnknownFailure { known_result },
-            } => assert!(
-                known_result.contains("expiry_submit=failed"),
-                "the diagnostic carries the write's own ambiguity: {known_result}"
+        assert!(
+            matches!(
+                outcome,
+                RestingSellerOutcome::Stopped {
+                    reason: RestingStopReason::Shutdown,
+                    ..
+                }
             ),
-            other => panic!("an unresolved expiry must fail closed, got {other:?}"),
-        }
+            "{outcome:?}"
+        );
         assert_eq!(
             backend.expire_calls().len(),
-            1,
-            "the ambiguous write is not repeated inside one reap: a second submit could land twice"
+            2,
+            "a second bounded attempt requires readback proving the exact order still present"
         );
         assert_eq!(
             backend.posts.load(Ordering::SeqCst),
@@ -7773,11 +8048,13 @@ mod tests {
         .await
         .unwrap();
 
+        let (_directory, watch) = watch("watcher-error");
+        std::fs::write(&watch.cursor_path, b"invalid cursor").unwrap();
         let outcome = supervise_with_timing(
             &seller,
             &backend,
             &cfg_for_seller(&tc, &seller),
-            &watch("watcher-error").1,
+            &watch,
             &id,
             std::future::pending(),
             fast_timing(),
@@ -7790,7 +8067,7 @@ mod tests {
             RestingSellerOutcome::Stopped {
                 reason: RestingStopReason::Watcher(ref error),
                 disposition: CancellationDisposition::Cancelled,
-            } if error.contains("authoritative match watcher failed")
+            } if error.contains("parse seller watch cursor")
         ));
         assert_eq!(backend.calls(), vec![(tc, id.order_id)]);
         assert!(backend.order_ids().is_empty());
@@ -8262,7 +8539,7 @@ mod tests {
 
         enum PendingWatcherOutcome {
             Match(Match),
-            Error(&'static str),
+            InvalidFill,
         }
 
         struct ScriptedExpiryBackend {
@@ -8387,9 +8664,12 @@ mod tests {
                                 price_per_tick: u128::from(matched.price_per_tick),
                             }])
                         }
-                        PendingWatcherOutcome::Error(error) => {
-                            Err(ChainError::Chain((*error).to_string()))
-                        }
+                        PendingWatcherOutcome::InvalidFill => Ok(vec![dexdo_core::MatchedFill {
+                            order_id: self.live.order_id,
+                            token_contract: self.live.token_contract.clone().unwrap(),
+                            ticks: 0,
+                            price_per_tick: self.live.price_per_tick,
+                        }]),
                     };
                 }
                 Ok(Vec::new())
@@ -8655,10 +8935,10 @@ mod tests {
                 "match waited {matched_elapsed:?} instead of winning promptly"
             );
 
-            let watcher_error = "scripted pinned match watcher failure";
+            let watcher_error = "seller fill ticks must be within";
             let (error_outcome, error_elapsed) = release_watcher_during_pending_expiry_read(
                 "issue-1168-pending-read-watcher-error",
-                PendingWatcherOutcome::Error(watcher_error),
+                PendingWatcherOutcome::InvalidFill,
                 false,
             )
             .await;
@@ -8760,6 +9040,28 @@ mod tests {
 
         #[test]
         fn deadline_read_reporting_escalates_only_for_consecutive_failures() {
+            // Tracing's callsite interest cache is process-global. A parallel expiry test
+            // without a subscriber can initialize these events as disabled during capture.
+            const CHILD: &str = "DEXDO_EXPIRY_READ_REPORT_TEST_CHILD";
+            if std::env::var_os(CHILD).is_none() {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "seller::liveness::tests::issue_1168_tests::deadline_read_reporting_escalates_only_for_consecutive_failures",
+                        "--nocapture",
+                    ])
+                    .env(CHILD, "1")
+                    .output()
+                    .expect("run expiry-read log assertions in an isolated test process");
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed;"),
+                    "isolated expiry-read log test failed or did not run: {stdout}\n{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                return;
+            }
+
             let isolated = capture_expiry_read_logs(
                 "issue-1168-isolated-failures",
                 vec![

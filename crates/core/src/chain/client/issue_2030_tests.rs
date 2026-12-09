@@ -30,6 +30,125 @@ fn issue_2030_wrong_producer(target: &str) -> Value {
         "data":{"producers":[target]}}})
 }
 
+async fn issue_2209_thread_redirect_roundtrip(thread: &str, account: &str, embedded: bool) {
+    let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", first.local_addr().unwrap());
+    let target = second.local_addr().unwrap().to_string();
+    let mut refusal = issue_2030_wrong_producer(&target);
+    refusal["error"]["data"]["thread_id"] = json!(thread);
+    let reply = if embedded {
+        (200, json!({"error":{"code":"INTERNAL_ERROR","message":format!(
+            "Block Producer returned non-success HTTP status 400 Bad Request: {refusal}"
+        )}}))
+    } else {
+        (400, refusal)
+    };
+    let (original, first_task) = issue_2030_producer_server(first, vec![reply]);
+    let (redirected, second_task) =
+        issue_2030_producer_server(second, vec![(200, json!({"result":{}}))]);
+    let result = send_message_routed_checked(
+        &build_money_post_http_client().unwrap(),
+        &endpoint,
+        "original-signed-boc",
+        account,
+        crate::address::DEXDO_DAPP_ID,
+        Some("original-message-id"),
+        SubmitKind::Claim,
+    )
+    .await;
+    first_task.await.unwrap();
+    if let Err(error) = result {
+        second_task.abort();
+        panic!("SDK-valid redirect failed: {error}");
+    }
+    second_task.await.unwrap();
+    let mut expected = original.lock().unwrap()[0].clone();
+    assert!(expected[0].get("thread_id").is_none());
+    expected[0]["thread_id"] = json!(thread);
+    assert_eq!(redirected.lock().unwrap().as_slice(), &[expected]);
+}
+
+#[tokio::test]
+async fn issue_2209_sdk_threads_redirect_without_changing_signed_identity() {
+    use tvm_client::processing::ThreadIdentifier;
+
+    let nonzero = ThreadIdentifier::from(std::array::from_fn(|index| index as u8));
+    for thread in [
+        ThreadIdentifier::default().to_string(),
+        nonzero.to_string(),
+        nonzero.to_string().to_uppercase(),
+    ] {
+        for embedded in [false, true] {
+            issue_2209_thread_redirect_roundtrip(&thread, &"1".repeat(64), embedded).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn issue_2209_latest_thread_is_preserved_across_redirect_hops() {
+    use tvm_client::processing::ThreadIdentifier;
+
+    let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let third = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", first.local_addr().unwrap());
+    let second_addr = second.local_addr().unwrap().to_string();
+    let third_addr = third.local_addr().unwrap().to_string();
+    let older_thread = ThreadIdentifier::default().to_string();
+    let newer_thread = ThreadIdentifier::from([1; 34]).to_string();
+    let final_thread = ThreadIdentifier::from([2; 34]).to_string();
+    let embedded = json!({"error":{"code":"WRONG_PRODUCER","data":{
+        "producers":[third_addr], "current_time":1, "thread_id":older_thread
+    }}});
+    let response = json!({"error":{"code":"INTERNAL_ERROR",
+        "message":format!("Block Producer returned non-success HTTP status 400 Bad Request: {embedded}"),
+        "data":{"tvm_sdk_error":{"data":{
+            "producers":[second_addr], "current_time":2, "thread_id":newer_thread
+        }}}
+    }});
+    let mut refusal = issue_2030_wrong_producer(&third_addr);
+    refusal["error"]["data"]["thread_id"] = json!(final_thread);
+    let (a, ta) = issue_2030_producer_server(first, vec![(200, response)]);
+    let (b, tb) = issue_2030_producer_server(second, vec![(400, refusal)]);
+    let (c, tc) = issue_2030_producer_server(third, vec![(200, json!({"result":{}}))]);
+    let result = send_message_routed_checked(
+        &build_money_post_http_client().unwrap(),
+        &endpoint,
+        "original-signed-boc",
+        &"1".repeat(64),
+        crate::address::DEXDO_DAPP_ID,
+        None,
+        SubmitKind::Claim,
+    )
+    .await;
+    ta.await.unwrap();
+    tb.abort();
+    tc.abort();
+    result.unwrap();
+    let mut expected = a.lock().unwrap()[0].clone();
+    expected[0]["thread_id"] = json!(newer_thread);
+    assert_eq!(b.lock().unwrap().as_slice(), std::slice::from_ref(&expected));
+    expected[0]["thread_id"] = json!(final_thread);
+    assert_eq!(c.lock().unwrap().as_slice(), &[expected]);
+}
+
+proptest::proptest! {
+    #[test]
+    fn issue_2209_sdk_thread_bytes_roundtrip_independently_of_account(
+        bytes in proptest::arbitrary::any::<[u8; 34]>(),
+        account in proptest::arbitrary::any::<[u8; 32]>(),
+        uppercase in proptest::bool::ANY,
+        embedded in proptest::bool::ANY,
+    ) {
+        let id = tvm_client::processing::ThreadIdentifier::from(bytes);
+        let thread = if uppercase { id.to_string().to_uppercase() } else { id.to_string() };
+        let account: String = account.iter().map(|byte| format!("{byte:02x}")).collect();
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+            .block_on(issue_2209_thread_redirect_roundtrip(&thread, &account, embedded));
+    }
+}
+
 fn issue_2030_backend(endpoint: &str) -> RealChainBackend {
     let deployment = deployed("");
     RealChainBackend {
@@ -229,10 +348,13 @@ async fn issue_2030_redirect_budget_is_bounded() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let endpoint = format!("http://{addr}");
+    let mut refusal = issue_2030_wrong_producer(&addr);
+    refusal["error"]["data"]["thread_id"] =
+        json!(tvm_client::processing::ThreadIdentifier::default().to_string());
     let (bodies, task) = issue_2030_producer_server(
         listener,
         (0..=crate::params::PRODUCER_REDIRECT_MAX_HOPS)
-            .map(|_| (400, issue_2030_wrong_producer(&addr)))
+            .map(|_| (400, refusal.clone()))
             .collect(),
     );
     let error = send_message_routed_checked(
@@ -312,7 +434,16 @@ fn issue_2030_malformed_redirects_are_not_posted() {
 
 #[tokio::test]
 async fn issue_2030_invalid_redirect_thread_is_not_replayed() {
-    for thread in ["a".repeat(62), "z".repeat(64)] {
+    let valid = tvm_client::processing::ThreadIdentifier::default();
+    for thread in [
+        "a".repeat(62),
+        "a".repeat(64),
+        "a".repeat(67),
+        "a".repeat(70),
+        "z".repeat(64),
+        "z".repeat(68),
+        format!("{valid:?}"),
+    ] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let mut refusal = issue_2030_wrong_producer(&endpoint);

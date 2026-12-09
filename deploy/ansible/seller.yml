@@ -1,0 +1,45 @@
+---
+# Preparing a BARE machine for our deployments.
+
+- name: Prepare the hosts
+  hosts: all:!gateway_extra
+  gather_facts: true
+
+  roles:
+    - role: base
+    - role: supervisor
+
+- name: Seller gateways
+  hosts: gateway
+  gather_facts: true
+
+  roles:
+    # Configuration and lifecycle only. Notes, market and offers stay a
+    # manual step on the box: they spend SHELL and are not convergent.
+    - role: seller_gateway
+
+  post_tasks:
+    # The last lines of the run, per host: in a play with this many roles the
+    # one thing worth having at the bottom is which gateway was just touched.
+    - name: Where this gateway lives
+      ansible.builtin.debug:
+        msg:
+          - "gateway {{ inventory_hostname }} configured from host_vars/{{ inventory_hostname }}.yml"
+          - "dir {{ seller_gateway_dir }}, network {{ seller_gateway_network }}, listen {{ seller_gateway_listen }}"
+
+    # Only while there is no market: once there is one, nothing here is left
+    # to do by hand, and printing it anyway trains people to ignore the block.
+    #
+    # It deliberately does NOT suggest `server.sh bringup`: that calls `notes`,
+    # which mints a note on the box and wants the wallet key there. The key
+    # stays on the operator's machine, so the market is created by re-running
+    # this playbook with the flag instead.
+    - name: What is left to do by hand
+      ansible.builtin.debug:
+        msg:
+          - "no state/market.json yet: the gateway is configured but not selling"
+          - "From the seller working directory, run dexdo note list --data-dir state --no-balances. Continue only if it lists exactly one note with the expected address."
+          - "Follow the private pool transfer in ../../docs/seller/seller-guide.md. Verify mode 0600 and owner root on the node before provisioning."
+          - "Then run from the kit directory to authorize provisioning (spends SHELL):"
+          - "  ansible-playbook -i {{ inventory_file | quote }} seller.yml --limit {{ inventory_hostname | quote }} --ask-vault-pass -e seller_gateway_allow_bringup=true"
+      when: not (_sg_market.stat.exists | default(false))

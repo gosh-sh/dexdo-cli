@@ -644,6 +644,10 @@ pub const SELLER_SCORE_BAIL_DELTA: i64 = -1;
 /// between the two measured populations: 12x above the substitution ceiling, below the honest floor.
 pub const DEFAULT_SPOTCHECK_THRESHOLD: f64 = 0.25;
 
+/// Maximum buyer-controlled reference requests per B7 seller probe (requests).
+/// Stop on the first matching variant; the seller is queried and paid only once.
+pub const SPOTCHECK_REFERENCE_MAX_ATTEMPTS: usize = 4;
+
 /// Default deterministic prompt used for buyer reference spot-checks.
 pub const DEFAULT_SPOTCHECK_PROBE: &str = "What is 17 times 23? Show your step-by-step reasoning.";
 
@@ -804,8 +808,15 @@ pub const UPSTREAM_ERROR_KEY_ECHO_PREFIX_CHARS: usize = 32;
 /// (32 MiB), inclusive.
 pub const UPSTREAM_RESPONSE_BODY_MAX_BYTES: usize = 32 * 1024 * 1024;
 
-/// How long the seller waits for a whole non-streamed (`"stream": false`) provider response.
-pub const UPSTREAM_UNSTREAMED_RESPONSE_TIMEOUT: Duration = Duration::from_secs(180);
+/// Default seller-owned deadline for a whole non-streamed (`"stream": false`) provider response.
+/// Covers the provider-call start through the complete body, independently of streaming and health.
+pub const UPSTREAM_UNSTREAMED_RESPONSE_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Default seller-owned wait for the first streamed provider output, in positive whole seconds.
+/// Covers the provider call through its first text, reasoning, tool call or media, independently
+/// of health checks; it does not limit the stream after output starts.
+pub const SELLER_PROVIDER_FIRST_OUTPUT_TIMEOUT_SECS: std::num::NonZeroU64 =
+    std::num::NonZeroU64::new(300).unwrap();
 
 /// Largest gateway protobuf frame the buyer accepts from the seller, in bytes (33 MiB), inclusive:
 /// a whole provider response ([`UPSTREAM_RESPONSE_BODY_MAX_BYTES`]) plus 1 MiB for its response

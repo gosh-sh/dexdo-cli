@@ -48,10 +48,11 @@ async fn probe_backpressure_2194_locally_spent_trial_returns_the_retry_response(
 #[tokio::test]
 async fn seller_retry_metadata_reaches_both_error_formats_2231() {
     for anthropic in [false, true] {
-        for (busy, onchain, expected) in [
-            (true, false, "deal_busy"),
-            (false, true, "onchain_deal_limit"),
-            (false, false, "deal_capacity_unavailable"),
+        for (busy, onchain, spent, expected) in [
+            (true, false, false, "deal_busy"),
+            (false, true, false, "onchain_deal_limit"),
+            (false, false, false, "deal_capacity_unavailable"),
+            (false, false, true, "deal_budget_exhausted"),
         ] {
             let mut status =
                 tonic::Status::resource_exhausted("diagnostic text is not a discriminator");
@@ -68,16 +69,30 @@ async fn seller_retry_metadata_reaches_both_error_formats_2231() {
                     .metadata_mut()
                     .insert("dexdo-limit", "onchain_deal_limit".parse().unwrap());
             }
+            if spent {
+                status
+                    .metadata_mut()
+                    .insert("dexdo-error-code", "deal_budget_exhausted".parse().unwrap());
+            }
             let response = capacity_response(&anyhow::Error::new(status), anthropic);
-            assert_eq!(response.status(), http::StatusCode::TOO_MANY_REQUESTS);
-            assert_eq!(response.headers()["retry-after"], "62");
-            assert_eq!(response.headers()["retry-after-ms"], "61001");
+            if spent {
+                assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+                assert!(!response.headers().contains_key("retry-after"));
+                assert!(!response.headers().contains_key("retry-after-ms"));
+            } else {
+                assert_eq!(response.status(), http::StatusCode::TOO_MANY_REQUESTS);
+                assert_eq!(response.headers()["retry-after"], "62");
+                assert_eq!(response.headers()["retry-after-ms"], "61001");
+            }
             assert_eq!(response.headers().contains_key("dexdo-limit"), onchain);
             let body = axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await
                 .unwrap();
             let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(body["error"]["code"], expected);
+            if spent {
+                assert_eq!(body["error"]["recovery_action"], "new_purchase");
+            }
             if onchain {
                 assert_eq!(
                     body["error"]["message"],

@@ -18,6 +18,10 @@ pub struct AnthropicConfig {
     /// The market model a request must name.
     pub frame_model: String,
     pub api_key_env: String,
+    /// Seller-owned first streamed output deadline; health probes use their own budget.
+    pub first_output_timeout: std::time::Duration,
+    /// Seller-owned deadline for the complete non-streamed response, including headers.
+    pub response_timeout: std::time::Duration,
 }
 
 impl AnthropicConfig {
@@ -36,6 +40,10 @@ impl AnthropicConfig {
                 .unwrap_or(&model.frame_model)
                 .to_string(),
             api_key_env: model.api_key_env.clone(),
+            first_output_timeout: std::time::Duration::from_secs(
+                dexdo_core::params::SELLER_PROVIDER_FIRST_OUTPUT_TIMEOUT_SECS.get(),
+            ),
+            response_timeout: dexdo_core::params::UPSTREAM_UNSTREAMED_RESPONSE_TIMEOUT,
         }
     }
 }
@@ -76,10 +84,13 @@ pub async fn run(
     else {
         let _ = send_event(
             &tx,
-            Err(Status::failed_precondition(format!(
-                "real upstream key absent ({})",
-                cfg.api_key_env
-            ))),
+            Err(crate::proxy_status::seller_error(
+                Status::failed_precondition(format!(
+                    "real upstream key absent ({})",
+                    cfg.api_key_env
+                )),
+                "proxy_configuration_error",
+            )),
         )
         .await;
         return;
@@ -89,6 +100,8 @@ pub async fn run(
         credentials: vec![("x-api-key", key)],
         request,
         served_model: None,
+        first_output_timeout: cfg.first_output_timeout,
+        response_timeout: cfg.response_timeout,
     };
     if let Err(status) = forward(call, &tx).await {
         let _ = send_event(&tx, Err(status)).await;
@@ -156,6 +169,10 @@ mod tests {
             model: "claude-provider-model".to_string(),
             frame_model: "anthropic--claude--x".to_string(),
             api_key_env: "PATH".to_string(),
+            first_output_timeout: std::time::Duration::from_secs(
+                dexdo_core::params::SELLER_PROVIDER_FIRST_OUTPUT_TIMEOUT_SECS.get(),
+            ),
+            response_timeout: dexdo_core::params::UPSTREAM_UNSTREAMED_RESPONSE_TIMEOUT,
         }
     }
 
@@ -285,6 +302,10 @@ mod tests {
             model: "claude-provider-model".into(),
             frame_model: "claude-provider-model".into(),
             api_key_env: "UNUSED".into(),
+            first_output_timeout: std::time::Duration::from_secs(
+                dexdo_core::params::SELLER_PROVIDER_FIRST_OUTPUT_TIMEOUT_SECS.get(),
+            ),
+            response_timeout: dexdo_core::params::UPSTREAM_UNSTREAMED_RESPONSE_TIMEOUT,
         };
         let request = probe_request(&cfg, "ping", Some(1));
         assert_eq!(

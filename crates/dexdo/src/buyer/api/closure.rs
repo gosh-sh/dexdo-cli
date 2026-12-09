@@ -187,6 +187,9 @@ impl SessionSettle {
         if anthropic {
             body["type"] = serde_json::json!("error");
         }
-        Some((http::StatusCode::GONE, axum::Json(body)).into_response())
+        Some(crate::proxy_status::buyer_error(
+            (http::StatusCode::GONE, axum::Json(body)).into_response(),
+            "http_request_denied",
+        ))
     }
 }

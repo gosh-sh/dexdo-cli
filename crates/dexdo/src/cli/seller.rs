@@ -2,9 +2,9 @@
 
 use crate::cli::args::SellerArgs;
 use crate::cli::commands::{
-    chain_doctor_preflight, enforce_model_registry_policy, expected_order_book_for_note,
+    enforce_model_registry_policy, expected_order_book_for_note,
     load_enabled_model_registry_policy, order_book_active_from_contracts,
-    resolve_model_registry_target, BookTarget,
+    resolve_model_registry_target, seller_chain_doctor_preflight, BookTarget,
 };
 use crate::cli::commands::{
     preload_model_registry_policy, save_runtime_deal_handle_for_network, RuntimeDealHandleInput,
@@ -12,9 +12,8 @@ use crate::cli::commands::{
 use crate::cli::deals;
 use crate::cli::policy;
 use crate::cli::seller_policy::{
-    apply_confirmed_seller_dispute, apply_seller_dispute_policy, apply_seller_terminal_policy,
-    classify_by_fact_advance_failure, classify_terminal_settlement, is_err_not_open,
-    AdvanceFailureDisposition,
+    apply_confirmed_seller_dispute, apply_seller_terminal_policy, classify_by_fact_advance_failure,
+    classify_terminal_settlement, is_err_not_open, AdvanceFailureDisposition,
 };
 use crate::cli::support::*;
 use anyhow::{bail, Context as _, Result};
@@ -77,10 +76,10 @@ impl dexdo::seller::ClaimStateObserver for OrdinaryCapacityObserver {
         self.gateway
             .prepare_probe_capacity(token_contract, delivered)
             .map_err(|error| {
-                dexdo_core::ChainError::Chain(format!(
-                    "TokenContract {}: persist probe delivery boundary before acceptProbe: {error}",
+                dexdo::seller::local_accounting_error(error.context(format!(
+                    "TokenContract {}: persist probe delivery boundary before acceptProbe",
                     display_token_contract(token_contract)
-                ))
+                )))
             })
     }
 
@@ -93,10 +92,10 @@ impl dexdo::seller::ClaimStateObserver for OrdinaryCapacityObserver {
             .reconcile_ordinary_capacity(token_contract, state)
             .map(|_| ())
             .map_err(|error| {
-                dexdo_core::ChainError::Chain(format!(
-                    "TokenContract {}: persist ordinary delivery capacity from claim state: {error}",
+                dexdo::seller::local_accounting_error(error.context(format!(
+                    "TokenContract {}: persist ordinary delivery capacity from claim state",
                     display_token_contract(token_contract)
-                ))
+                )))
             })
     }
 
@@ -107,19 +106,28 @@ impl dexdo::seller::ClaimStateObserver for OrdinaryCapacityObserver {
         self.gateway
             .mark_deal_terminal(token_contract)
             .map_err(|error| {
-                dexdo_core::ChainError::Chain(format!(
-                    "TokenContract {}: remove terminal ordinary delivery capacity: {error}",
+                dexdo::seller::local_accounting_error(error.context(format!(
+                    "TokenContract {}: remove terminal ordinary delivery capacity",
                     display_token_contract(token_contract)
-                ))
+                )))
             })
     }
 
     fn observe_chain_unavailable(
         &self,
         token_contract: &dexdo_core::TokenContract,
-        _error: &dexdo_core::ChainError,
+        error: &dexdo_core::ChainError,
     ) -> dexdo::seller::gateway::ChainUnavailableAction {
-        self.gateway.report_chain_unavailable(token_contract)
+        if matches!(error, dexdo_core::ChainError::StorageUnavailable(_)) {
+            self.gateway.pause_deal(token_contract, "claim");
+            dexdo::seller::gateway::ChainUnavailableAction::Stop
+        } else {
+            self.gateway.report_chain_unavailable(token_contract)
+        }
+    }
+
+    fn observe_chain_available(&self, token_contract: &dexdo_core::TokenContract) {
+        self.gateway.resume_deal(token_contract, "claim");
     }
 
     fn observe_probe_decision(
@@ -182,10 +190,10 @@ impl dexdo::seller::ClaimStateObserver for ClaimMeasurementObserver {
         self.gateway
             .prepare_probe_capacity(token_contract, delivered)
             .map_err(|error| {
-                dexdo_core::ChainError::Chain(format!(
-                    "TokenContract {}: persist probe delivery boundary before acceptProbe: {error}",
+                dexdo::seller::local_accounting_error(error.context(format!(
+                    "TokenContract {}: persist probe delivery boundary before acceptProbe",
                     display_token_contract(token_contract)
-                ))
+                )))
             })
     }
 
@@ -200,9 +208,18 @@ impl dexdo::seller::ClaimStateObserver for ClaimMeasurementObserver {
     fn observe_chain_unavailable(
         &self,
         token_contract: &dexdo_core::TokenContract,
-        _error: &dexdo_core::ChainError,
+        error: &dexdo_core::ChainError,
     ) -> dexdo::seller::gateway::ChainUnavailableAction {
-        self.gateway.report_chain_unavailable(token_contract)
+        if matches!(error, dexdo_core::ChainError::StorageUnavailable(_)) {
+            self.gateway.pause_deal(token_contract, "claim");
+            dexdo::seller::gateway::ChainUnavailableAction::Stop
+        } else {
+            self.gateway.report_chain_unavailable(token_contract)
+        }
+    }
+
+    fn observe_chain_available(&self, token_contract: &dexdo_core::TokenContract) {
+        self.gateway.resume_deal(token_contract, "claim");
     }
 
     fn observe_probe_decision(
@@ -252,6 +269,23 @@ fn funded_tick_budget(token_contract: &str, funded_tokens: u128, tick_size: u64)
 
 #[async_trait::async_trait]
 impl dexdo::seller::SubscriptionKeeperObserver for SubscriptionCapacityObserver {
+    fn observe_chain_unavailable(
+        &self,
+        token_contract: &dexdo_core::TokenContract,
+        error: &dexdo_core::ChainError,
+    ) {
+        if matches!(error, dexdo_core::ChainError::StorageUnavailable(_)) {
+            self.gateway.pause_deal(token_contract, "subscription");
+        } else {
+            self.gateway
+                .report_chain_unavailable_for(token_contract, "subscription");
+        }
+    }
+
+    fn observe_chain_available(&self, token_contract: &dexdo_core::TokenContract) {
+        self.gateway.resume_deal(token_contract, "subscription");
+    }
+
     async fn observe(
         &self,
         token_contract: &dexdo_core::TokenContract,
@@ -269,10 +303,10 @@ impl dexdo::seller::SubscriptionKeeperObserver for SubscriptionCapacityObserver 
             None => self.gateway.mark_subscription_terminal(token_contract),
         };
         result.map_err(|error| {
-            dexdo_core::ChainError::Chain(format!(
-                "TokenContract {}: persist subscription delivery capacity from keeper snapshot: {error}",
+            dexdo::seller::local_accounting_error(error.context(format!(
+                "TokenContract {}: persist subscription delivery capacity from keeper snapshot",
                 display_token_contract(token_contract)
-            ))
+            )))
         })
     }
 }
@@ -651,16 +685,24 @@ async fn seller_unsold_is_retired_and_unfunded(
     token_contract: &str,
     chain: &dyn dexdo_core::ChainBackend,
 ) -> Result<bool> {
-    if !dexdo::seller::seller_unsold_is_retired(
-        &seller_watch_cursor_path(deals_dir, token_contract)?,
-        &token_contract.to_string(),
-    )? {
+    if !dexdo::seller::retry_seller_read(token_contract, || async {
+        dexdo::seller::seller_unsold_is_retired(
+            &seller_watch_cursor_path(deals_dir, token_contract)?,
+            &token_contract.to_string(),
+        )
+    })
+    .await?
+    {
         return Ok(false);
     }
-    Ok(!chain
-        .deal_state(&token_contract.to_string())
-        .await?
-        .is_some_and(|state| state.funded))
+    Ok(!dexdo::seller::retry_seller_read(token_contract, || async {
+        chain
+            .deal_state(&token_contract.to_string())
+            .await
+            .map_err(anyhow::Error::new)
+    })
+    .await?
+    .is_some_and(|state| state.funded))
 }
 
 /// Called under the note-wide pool lock before reprovision. Retire unsold capacity for the old
@@ -1082,22 +1124,75 @@ async fn seller_gateway_tls_for_startup(
     })
 }
 
+// Only read/local-recovery futures belong here. Cancelling a money submission would lose
+// its reconciliation context, so those retain their existing shutdown handling.
+async fn seller_startup_read<S, T>(
+    shutdown: std::pin::Pin<&mut S>,
+    read: impl std::future::Future<Output = Result<T>>,
+) -> Result<T>
+where
+    S: std::future::Future<Output = ()> + ?Sized,
+{
+    tokio::select! {
+        biased;
+        result = read => result,
+        _ = shutdown => bail!("seller startup recovery interrupted by shutdown; saved deal identities and accounting are retained"),
+    }
+}
+
 async fn read_open_seller_handover(
     tc: &str,
     mut read_state: impl AsyncFnMut() -> Result<Option<dexdo_core::DealChainState>>,
-    read_handover: impl AsyncFnOnce() -> Result<Option<Vec<u8>>>,
+    mut read_handover: impl AsyncFnMut() -> Result<Option<Vec<u8>>>,
 ) -> Result<Option<Vec<u8>>> {
-    if !read_state()
-        .await?
-        .is_some_and(|state| state.funded && state.opened && !state.is_stopped())
-    {
+    let state = loop {
+        match read_state().await {
+            Err(error) => {
+                dexdo::telemetry::seller_external_call_failed(tc, "handover", &error);
+                tracing::warn!(token_contract = %display_token_contract(tc), %error, "seller retained handover recovery");
+                tokio::time::sleep(
+                    dexdo_core::params::ClaimConfirmationParams::canonical().poll_interval,
+                )
+                .await;
+            }
+            result => break result?,
+        }
+    };
+    if !state.is_some_and(|state| state.funded && state.opened && !state.is_stopped()) {
         return Ok(None);
     }
-    if let Some(ciphertext) = read_handover().await? {
-        return Ok(Some(ciphertext));
+
+    let ciphertext = loop {
+        match read_handover().await {
+            Err(error) => {
+                dexdo::telemetry::seller_external_call_failed(tc, "handover", &error);
+                tracing::warn!(token_contract = %display_token_contract(tc), %error, "seller retained handover recovery");
+                tokio::time::sleep(
+                    dexdo_core::params::ClaimConfirmationParams::canonical().poll_interval,
+                )
+                .await;
+            }
+            result => break result?,
+        }
+    };
+    if ciphertext.is_some() {
+        return Ok(ciphertext);
     }
-    // STOP may have removed the account between getState and getEndpointCipher.
-    if read_state().await?.is_none_or(|state| state.is_stopped()) {
+
+    let after = loop {
+        match read_state().await {
+            Err(error) => {
+                dexdo::telemetry::seller_external_call_failed(tc, "handover", &error);
+                tracing::warn!(token_contract = %display_token_contract(tc), %error, "seller retained handover recovery");
+                tokio::time::sleep(
+                    dexdo_core::params::ClaimConfirmationParams::canonical().poll_interval,
+                )
+                .await;
+            }
+            result => break result?,
+        }
+    };
+    if after.is_none_or(|state| state.is_stopped()) {
         return Ok(None);
     }
     bail!(
@@ -1541,7 +1636,8 @@ async fn record_advance_result(
     terminal_receipts: &mut JoinSet<SellerTerminalReceiptResult>,
     seller_policy: &policy::SellerRuntimePolicy,
     first_error: &mut Option<anyhow::Error>,
-) {
+) -> Result<Option<SellerAdvanceResult>> {
+    let mut driver_error = None;
     match joined {
         Ok((
             token_contract,
@@ -1555,7 +1651,7 @@ async fn record_advance_result(
             tracing::info!(
                 token_contract = %display_token_contract(&token_contract),
                 claimed_tokens,
-                "seller pool deal reached terminal by-fact state"
+                "seller pool advance completed; reconciling its settlement state"
             );
             let mut seller_stop_attempted = false;
             match chain.deal_state(&token_contract).await {
@@ -1577,7 +1673,7 @@ async fn record_advance_result(
                                 "seller closed an open deal after its paid billing reservation was exhausted"
                             );
                             if let Err(error) = seller.state.mark_deal_terminal(&token_contract) {
-                                first_error.get_or_insert_with(|| {
+                                driver_error.get_or_insert_with(|| {
                                     anyhow::anyhow!(
                                         "--token-contract {}: sellerStop succeeded after billing exhaustion, \
                                          but terminal capacity cleanup failed: {error}",
@@ -1587,13 +1683,18 @@ async fn record_advance_result(
                             }
                         }
                         Err(error) => {
-                            first_error.get_or_insert_with(|| {
-                                anyhow::anyhow!(
-                                    "--token-contract {}: paid billing reservation was exhausted, \
-                                     but sellerStop failed: {error}",
-                                    display_token_contract(&token_contract)
-                                )
-                            });
+                            dexdo::telemetry::seller_external_call_failed(
+                                &token_contract,
+                                "seller_stop",
+                                &error,
+                            );
+                            return Ok(Some((
+                                token_contract,
+                                chain,
+                                delivery,
+                                terminal_self_destruct_expected,
+                                Ok(claimed_tokens),
+                            )));
                         }
                     }
                 }
@@ -1608,7 +1709,7 @@ async fn record_advance_result(
                         claimed_tokens,
                         state,
                     ) {
-                        first_error.get_or_insert(error);
+                        driver_error.get_or_insert(error);
                     }
                 }
                 Ok(None) if terminal_self_destruct_expected => {
@@ -1621,7 +1722,7 @@ async fn record_advance_result(
                     );
                 }
                 Ok(None) => {
-                    first_error.get_or_insert_with(|| {
+                    driver_error.get_or_insert_with(|| {
                         anyhow::anyhow!(
                             "--token-contract {}: authoritative terminal deal state is unavailable; \
                              refusing to guess buyer_no_show from claimed_tokens={claimed_tokens}",
@@ -1630,26 +1731,26 @@ async fn record_advance_result(
                     });
                 }
                 Err(error) => {
-                    first_error.get_or_insert_with(|| {
-                        anyhow::anyhow!(
-                            "--token-contract {}: authoritative terminal deal state is unreadable; \
-                             refusing to guess buyer_no_show from claimed_tokens={claimed_tokens}: {error}",
-                            display_token_contract(&token_contract)
-                        )
-                    });
+                    dexdo::telemetry::seller_external_call_failed(&token_contract, "read", &error);
+                    seller
+                        .state
+                        .report_chain_unavailable_for(&token_contract, "settlement");
+                    return Ok(Some((
+                        token_contract,
+                        chain,
+                        delivery,
+                        terminal_self_destruct_expected,
+                        Ok(claimed_tokens),
+                    )));
                 }
             }
+            seller.state.resume_deal(&token_contract, "settlement");
             seller.state.unregister_stream(&token_contract);
             if !seller_stop_attempted {
                 spawn_buyer_stop_receipt_wait(terminal_receipts, token_contract, chain, delivery);
             }
         }
-        Ok((token_contract, chain, delivery, _, Err(error))) => {
-            tracing::error!(
-                token_contract = %display_token_contract(&token_contract),
-                error = %error,
-                "seller pool isolated a failed deal"
-            );
+        Ok((token_contract, chain, delivery, terminal_self_destruct_expected, Err(error))) => {
             let resolved = if is_err_not_open(&error) {
                 match classify_by_fact_advance_failure(chain.as_ref(), &token_contract, &error)
                     .await
@@ -1664,7 +1765,7 @@ async fn record_advance_result(
                         true
                     }
                     Ok(AdvanceFailureDisposition::Fault { reason }) => {
-                        first_error.get_or_insert_with(|| {
+                        driver_error.get_or_insert_with(|| {
                             anyhow::anyhow!(
                                 "--token-contract {}: by-fact advance failed: {error}; \
                                  ERR_NOT_OPEN terminal check: {reason}",
@@ -1673,8 +1774,27 @@ async fn record_advance_result(
                         });
                         false
                     }
+                    Err(classify_error)
+                        if dexdo::seller::recoverable_seller_read(&classify_error) =>
+                    {
+                        seller
+                            .state
+                            .report_chain_unavailable_for(&token_contract, "settlement");
+                        dexdo::telemetry::seller_external_call_failed(
+                            &token_contract,
+                            "settlement_read",
+                            &classify_error,
+                        );
+                        return Ok(Some((
+                            token_contract,
+                            chain,
+                            delivery,
+                            terminal_self_destruct_expected,
+                            Err(error),
+                        )));
+                    }
                     Err(classify_error) => {
-                        first_error.get_or_insert_with(|| {
+                        driver_error.get_or_insert_with(|| {
                             anyhow::anyhow!(
                                 "--token-contract {}: by-fact advance failed: {error}; \
                                  ERR_NOT_OPEN terminal classification failed: {classify_error}",
@@ -1692,6 +1812,25 @@ async fn record_advance_result(
                 let terminal =
                     match classify_terminal_settlement(chain.as_ref(), &token_contract).await {
                         Ok(reason) => reason,
+                        Err(receipt_error)
+                            if dexdo::seller::recoverable_seller_read(&receipt_error) =>
+                        {
+                            seller
+                                .state
+                                .report_chain_unavailable_for(&token_contract, "settlement");
+                            dexdo::telemetry::seller_external_call_failed(
+                                &token_contract,
+                                "settlement_read",
+                                &receipt_error,
+                            );
+                            return Ok(Some((
+                                token_contract,
+                                chain,
+                                delivery,
+                                terminal_self_destruct_expected,
+                                Err(error),
+                            )));
+                        }
                         Err(receipt_error) => {
                             tracing::warn!(
                                 token_contract = %display_token_contract(&token_contract),
@@ -1711,44 +1850,81 @@ async fn record_advance_result(
                     );
                     true
                 } else {
-                    match apply_seller_dispute_policy(
-                        chain.as_ref(),
-                        &token_contract,
-                        seller_policy,
-                        "advance-error",
-                    )
-                    .await
-                    {
-                        Ok(resolved) => resolved,
-                        Err(policy_error) => {
-                            first_error.get_or_insert(policy_error);
-                            false
-                        }
-                    }
+                    false
                 }
             };
+            if !resolved && driver_error.is_none() && !is_err_not_open(&error) {
+                match chain.deal_state(&token_contract).await {
+                    Ok(Some(state)) if state.disputed => {
+                        if seller_policy.dispute_against_me
+                            == policy::SellerDisputeAgainstMeAction::ReleaseIfClean
+                        {
+                            // The active task will run the selected release and its readback.
+                            return Ok(Some((
+                                token_contract,
+                                chain,
+                                delivery,
+                                terminal_self_destruct_expected,
+                                Err(error),
+                            )));
+                        }
+                        if let Err(policy_error) = apply_confirmed_seller_dispute(
+                            chain.as_ref(),
+                            &token_contract,
+                            seller_policy,
+                            "advance-error",
+                        )
+                        .await
+                        {
+                            first_error.get_or_insert(policy_error);
+                            seller.state.unregister_stream(&token_contract);
+                            return Ok(None);
+                        }
+                    }
+                    Err(read_error) => {
+                        dexdo::telemetry::seller_external_call_failed(
+                            &token_contract,
+                            "settlement_read",
+                            &read_error,
+                        );
+                        seller
+                            .state
+                            .report_chain_unavailable_for(&token_contract, "settlement");
+                        return Ok(Some((
+                            token_contract,
+                            chain,
+                            delivery,
+                            terminal_self_destruct_expected,
+                            Err(error),
+                        )));
+                    }
+                    _ => {}
+                }
+            }
             if !resolved {
-                tracing::error!(
-                    token_contract = %display_token_contract(&token_contract),
-                    "seller pool stopped serving an unresolved funded deal; settlement is unconfirmed \
-                     and operator action is required"
-                );
+                driver_error.get_or_insert_with(|| {
+                    anyhow::anyhow!(
+                        "--token-contract {}: by-fact advance failed: {error}",
+                        display_token_contract(&token_contract)
+                    )
+                });
+                seller.state.unregister_stream(&token_contract);
+                return Err(driver_error.expect("unresolved driver failure"));
             }
-            if !resolved && first_error.is_none() {
-                first_error.replace(anyhow::anyhow!(
-                    "--token-contract {}: by-fact advance failed: {error}",
-                    display_token_contract(&token_contract)
-                ));
-            }
+            seller.state.resume_deal(&token_contract, "settlement");
             seller.state.unregister_stream(&token_contract);
             if resolved {
                 spawn_buyer_stop_receipt_wait(terminal_receipts, token_contract, chain, delivery);
             }
         }
         Err(error) => {
-            first_error
+            driver_error
                 .get_or_insert_with(|| anyhow::anyhow!("seller advance task panicked: {error}"));
         }
+    }
+    match driver_error {
+        Some(error) => Err(error),
+        None => Ok(None),
     }
 }
 
@@ -1836,6 +2012,7 @@ fn adopt_run_gateway(handle: &mut deals::DealHandle, gateway_advertise: &str) ->
     ))
 }
 
+#[derive(Clone)]
 struct SellerMarketHandle {
     path: std::path::PathBuf,
     handle: deals::DealHandle,
@@ -1880,7 +2057,7 @@ fn seller_market_handle_records_matching(
     let mut records: std::collections::HashMap<String, SellerMarketHandle> =
         std::collections::HashMap::new();
     let dir = deals::resolve_deals_dir(deals_dir)?;
-    for (path, handle) in deals::list_deal_handles(&dir)? {
+    for (path, handle) in deals::list_seller_recovery_handles(&dir)? {
         if handle.role != deals::DealHandleRole::Seller
             || network.is_some_and(|network| handle.network != network)
             || !includes_note(&deals::normalize_addr(&handle.note_addr))
@@ -1954,10 +2131,11 @@ async fn reconcile_seller_pending_provisions(
         let address = dexdo_core::address::parse_chain_address(token_contract)
             .with_context(context)?
             .into_chain();
-        chain
-            .provision_account_exists(&address)
-            .await
-            .with_context(context)?;
+        dexdo::seller::retry_seller_read_operation(token_contract, "pending_provision", || async {
+            chain.provision_account_exists(&address).await
+        })
+        .await
+        .with_context(context)?;
     }
     for (path, token_contract) in pending {
         deals::persist_provision_pending(&path, false).with_context(|| {
@@ -2215,25 +2393,89 @@ fn reconcile_seller_replacement_link(
     Ok(Some(candidate.token_contract.clone()))
 }
 
+// Expiry is tied to one immutable order id. Reconcile before each attempt and keep one
+// submission in flight; even a lost submit response can be resolved by its readback.
+async fn remove_expired_seller_order(
+    tc: &str,
+    mut read: impl AsyncFnMut() -> Result<Option<bool>>,
+    mut submit: impl AsyncFnMut() -> Result<()>,
+) -> Result<()> {
+    let timing = SellerLivenessParams::canonical();
+    loop {
+        match tokio::time::timeout(timing.offer_reap_timeout, read()).await {
+            Ok(Ok(Some(true))) => return Ok(()),
+            Ok(Ok(Some(false))) => {}
+            Ok(Ok(None)) => {
+                tokio::time::sleep(timing.offer_reap_poll).await;
+                continue;
+            }
+            result => {
+                let error = match result {
+                    Ok(Err(error)) => error,
+                    Err(error) => error.into(),
+                    _ => unreachable!(),
+                };
+                dexdo::telemetry::seller_external_call_failed(tc, "expiry_read", &error);
+                tokio::time::sleep(timing.offer_reap_poll).await;
+                continue;
+            }
+        }
+        let attempt = async {
+            let submit = submit();
+            let confirmation = async {
+                loop {
+                    tokio::time::sleep(timing.offer_reap_poll).await;
+                    match read().await {
+                        Ok(Some(true)) => return,
+                        Ok(_) => {}
+                        Err(error) => {
+                            dexdo::telemetry::seller_external_call_failed(tc, "expiry_read", &error)
+                        }
+                    }
+                }
+            };
+            tokio::pin!(submit, confirmation);
+            tokio::select! {
+                _ = &mut confirmation => {},
+                result = &mut submit => {
+                    if let Err(error) = result {
+                        dexdo::telemetry::seller_external_call_failed(tc, "expire", &error);
+                    }
+                    confirmation.await;
+                }
+            }
+        };
+        match tokio::time::timeout(timing.offer_reap_timeout, attempt).await {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                dexdo::telemetry::seller_external_call_failed(tc, "expiry_confirmation", &error)
+            }
+        }
+        // Retry only after another successful authoritative pass proves the exact row remains.
+    }
+}
+
 async fn sweep_expired_seller_offer(
     chain: &dyn dexdo_core::ChainBackend,
     token_contract: &str,
     note_addr: &str,
     frame_model: &str,
 ) -> Result<()> {
-    if chain
-        .has_pending_sell_offer(&token_contract.to_string())
-        .await
-        .unwrap_or(true)
+    let tc = token_contract.to_owned();
+    if dexdo::seller::retry_seller_read(tc.as_str(), || async {
+        Ok(chain.has_pending_sell_offer(&tc).await?)
+    })
+    .await?
     {
         return Ok(());
     }
     let token_contract_display = display_token_contract(token_contract);
     let expected_owner = dexdo_core::normalize_wallet_address(note_addr)
         .map_err(|error| anyhow::anyhow!("invalid seller note for expiry sweep: {error}"))?;
-    let rows = chain
-        .raw_resting_sell_orders_for_tc(&token_contract.to_string())
-        .await?;
+    let rows = dexdo::seller::retry_seller_read(&tc, || async {
+        Ok(chain.raw_resting_sell_orders_for_tc(&tc).await?)
+    })
+    .await?;
     for row in rows {
         let owner = dexdo_core::normalize_wallet_address(&row.owner_note).map_err(|error| {
             anyhow::anyhow!(
@@ -2248,78 +2490,33 @@ async fn sweep_expired_seller_offer(
             continue;
         }
 
-        let timing = SellerLivenessParams::canonical();
-        let deadline = tokio::time::Instant::now() + timing.offer_reap_timeout;
-        let submit = match tokio::time::timeout_at(
-            deadline,
-            chain.expire_resting_sell_order(&token_contract.to_string(), row.order_id),
-        )
-        .await
-        {
-            Ok(Ok(())) => "submitted".to_string(),
-            Ok(Err(error)) => format!("failed: {error}"),
-            Err(_) => "timeout".to_string(),
-        };
-
-        loop {
-            let observed = tokio::time::timeout_at(deadline, async {
-                let rows = chain
-                    .raw_resting_sell_orders_for_tc(&token_contract.to_string())
-                    .await?;
-                let latch = chain
-                    .token_contract_offer_latch(&token_contract.to_string())
-                    .await?;
-                Ok::<_, dexdo_core::ChainError>((rows, latch))
-            })
-            .await;
-            match observed {
-                Ok(Ok((rows, Some(latch))))
-                    if rows
-                        .iter()
-                        .all(|candidate| candidate.order_id != row.order_id)
-                        && !latch.offer_posted =>
-                {
-                    tracing::info!(
-                        token_contract = %token_contract_display,
-                        frame_model,
-                        order_id = row.order_id,
-                        deadline = row.deadline,
-                        expiry_submit = %submit,
-                        "seller startup swept expired offer"
-                    );
-                    break;
-                }
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => {
-                    if tokio::time::Instant::now() >= deadline {
-                        bail!(
-                            "seller startup could not confirm expired offer removal for \
-                             TokenContract {token_contract_display}, order {}: submit={submit}; {error}",
-                            row.order_id
-                        );
+        remove_expired_seller_order(
+            &tc,
+            async || {
+                let rows = chain.raw_resting_sell_orders_for_tc(&tc).await?;
+                let latch = chain.token_contract_offer_latch(&tc).await?;
+                let present = rows
+                    .iter()
+                    .any(|candidate| candidate.order_id == row.order_id);
+                Ok(if present {
+                    Some(false)
+                } else {
+                    match latch {
+                        Some(latch) if !latch.offer_posted => Some(true),
+                        Some(_) => None,
+                        None => chain
+                            .deal_state(&tc)
+                            .await?
+                            .is_none_or(|state| state.is_stopped())
+                            .then_some(true),
                     }
-                }
-                Err(_) => {
-                    bail!(
-                        "seller startup timed out confirming expired offer removal for \
-                         TokenContract {token_contract_display}, order {}: submit={submit}",
-                        row.order_id
-                    );
-                }
-            }
-            if tokio::time::Instant::now() >= deadline {
-                bail!(
-                    "seller startup could not confirm expired offer removal for TokenContract \
-                     {token_contract_display}, order {}: submit={submit}",
-                    row.order_id
-                );
-            }
-            let wake = std::cmp::min(
-                tokio::time::Instant::now() + timing.offer_reap_poll,
-                deadline,
-            );
-            tokio::time::sleep_until(wake).await;
-        }
+                })
+            },
+            async || Ok(chain.expire_resting_sell_order(&tc, row.order_id).await?),
+        )
+        .await?;
+        tracing::info!(token_contract = %token_contract_display, frame_model, order_id = row.order_id,
+            "seller startup swept expired offer");
     }
     Ok(())
 }
@@ -2351,22 +2548,30 @@ async fn sweep_configured_seller_model_books(
             "invalid startup TokenContract {initial_token_contract_display} for model validation: {error}"
         )
     })?;
-    let on_chain_model = chain
-        .token_contract_model_name(&token_contract)
-        .await?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "startup TokenContract {initial_token_contract_display} exposes no on-chain model name"
-            )
-        })?;
-    let on_chain_model_hash = chain
-        .token_contract_model_hash(&token_contract)
-        .await?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "startup TokenContract {initial_token_contract_display} exposes no on-chain model hash"
-            )
-        })?;
+    let on_chain_model = dexdo::seller::retry_seller_read(initial_token_contract, || async {
+        chain
+            .token_contract_model_name(&token_contract)
+            .await
+            .map_err(|error| dexdo_core::ChainError::Transport(format!("{error:#}")).into())
+    })
+    .await?
+    .ok_or_else(|| {
+        anyhow::anyhow!(
+            "startup TokenContract {initial_token_contract_display} exposes no on-chain model name"
+        )
+    })?;
+    let on_chain_model_hash = dexdo::seller::retry_seller_read(initial_token_contract, || async {
+        chain
+            .token_contract_model_hash(&token_contract)
+            .await
+            .map_err(|error| dexdo_core::ChainError::Transport(format!("{error:#}")).into())
+    })
+    .await?
+    .ok_or_else(|| {
+        anyhow::anyhow!(
+            "startup TokenContract {initial_token_contract_display} exposes no on-chain model hash"
+        )
+    })?;
     let startup_model_hash = dexdo_core::model_hash_for(startup_frame_model);
     if on_chain_model != startup_frame_model
         || !on_chain_model_hash.eq_ignore_ascii_case(&startup_model_hash)
@@ -2381,21 +2586,24 @@ async fn sweep_configured_seller_model_books(
         .map_err(|error| anyhow::anyhow!("invalid seller note for expiry sweep: {error}"))?;
     let models = dexdo::seller::ModelsConfig::load(&args.models)?;
     let mut frame_models = std::collections::HashSet::new();
-    let timing = SellerLivenessParams::canonical();
 
     for model in models.models.values() {
         if !frame_models.insert(model.frame_model.clone()) {
             continue;
         }
         let model_hash = dexdo_core::model_hash_for(&model.frame_model);
-        let snapshot = chain
-            .inference_orderbook_snapshot_for_note(
-                &note,
-                &model.frame_model,
-                &model_hash,
-                dexdo_core::TICK_SIZE,
-            )
-            .await?;
+        let snapshot = dexdo::seller::retry_seller_read(initial_token_contract, || async {
+            chain
+                .inference_orderbook_snapshot_for_note(
+                    &note,
+                    &model.frame_model,
+                    &model_hash,
+                    dexdo_core::TICK_SIZE,
+                )
+                .await
+                .map_err(|error| dexdo_core::ChainError::Transport(format!("{error:#}")).into())
+        })
+        .await?;
         let order_book_display = dexdo_core::address::display(&snapshot.order_book);
         let order_book = dexdo_core::Address::parse(&snapshot.order_book).map_err(|error| {
             anyhow::anyhow!(
@@ -2461,83 +2669,37 @@ async fn sweep_configured_seller_model_books(
                         row.order_id
                     )
                 })?;
-            let deadline = tokio::time::Instant::now() + timing.offer_reap_timeout;
-            let submit = match tokio::time::timeout_at(
-                deadline,
-                chain.expire_inference_order(&order_book, row.order_id),
-            )
-            .await
-            {
-                Ok(Ok(_)) => "submitted".to_string(),
-                Ok(Err(error)) => format!("failed: {error}"),
-                Err(_) => "timeout".to_string(),
-            };
-
-            loop {
-                let observed = tokio::time::timeout_at(deadline, async {
-                    let still_present = chain
+            remove_expired_seller_order(
+                row.token_contract
+                    .as_deref()
+                    .unwrap_or(initial_token_contract),
+                async || {
+                    let present = chain
                         .inference_orderbook_parsed_order(&order_book, row.order_id)
                         .await?
                         .is_some();
                     let latch = match token_contract.as_ref() {
-                        Some(token_contract) => chain.token_contract_offer(token_contract).await?,
+                        Some(tc) => chain.token_contract_offer(tc).await?,
                         None => None,
                     };
-                    Ok::<_, anyhow::Error>((still_present, latch))
-                })
-                .await;
-                match observed {
-                    Ok(Ok((false, latch)))
-                        if latch.as_ref().is_none_or(|latch| !latch.offer_posted) =>
-                    {
-                        tracing::info!(
-                            order_book = %order_book_display,
-                            frame_model = %model.frame_model,
-                            token_contract = %dexdo_core::address::display_self_dapp_opt(
-                                row.token_contract.as_deref(),
-                                "none"
-                            ),
-                            order_id = row.order_id,
-                            deadline = row.deadline,
-                            expiry_submit = %submit,
-                            "seller startup swept expired offer"
-                        );
-                        break;
-                    }
-                    Ok(Ok(_)) => {}
-                    Ok(Err(error)) => {
-                        if tokio::time::Instant::now() >= deadline {
-                            bail!(
-                                "seller startup could not confirm expired offer removal from {} for order {}: \
-                                 submit={submit}; {error}",
-                                order_book_display,
-                                row.order_id
-                            );
-                        }
-                    }
-                    Err(_) => {
-                        bail!(
-                            "seller startup timed out confirming expired offer removal from {} for order {}: \
-                             submit={submit}",
-                            order_book_display,
-                            row.order_id
-                        );
-                    }
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    bail!(
-                        "seller startup could not confirm expired offer removal from {} for order {}: \
-                         submit={submit}",
-                        order_book_display,
-                        row.order_id
-                    );
-                }
-                let wake = std::cmp::min(
-                    tokio::time::Instant::now() + timing.offer_reap_poll,
-                    deadline,
-                );
-                tokio::time::sleep_until(wake).await;
-            }
+                    Ok(if present {
+                        Some(false)
+                    } else if latch.is_none_or(|latch| !latch.offer_posted) {
+                        Some(true)
+                    } else {
+                        None
+                    })
+                },
+                async || {
+                    chain
+                        .expire_inference_order(&order_book, row.order_id)
+                        .await?;
+                    Ok(())
+                },
+            )
+            .await?;
+            tracing::info!(order_book = %order_book_display, frame_model = %model.frame_model,
+                order_id = row.order_id, "seller startup swept expired offer");
         }
     }
     Ok(())
@@ -2567,7 +2729,11 @@ where
     .await?;
 
     let mut retained = std::collections::HashSet::new();
-    if seller_startup_deal_is_serviceable(initial_chain.as_ref(), initial_token_contract).await? {
+    if dexdo::seller::retry_seller_read(initial_token_contract, || {
+        seller_startup_deal_is_serviceable(initial_chain.as_ref(), initial_token_contract)
+    })
+    .await?
+    {
         retained.insert(initial_key.clone());
     }
 
@@ -2583,7 +2749,10 @@ where
             &record.market.frame_model,
         )
         .await?;
-        if seller_startup_deal_is_serviceable(chain.as_ref(), &record.market.token_contract).await?
+        if dexdo::seller::retry_seller_read(&record.market.token_contract, || {
+            seller_startup_deal_is_serviceable(chain.as_ref(), &record.market.token_contract)
+        })
+        .await?
         {
             retained.insert(key.clone());
         }
@@ -2623,9 +2792,14 @@ async fn recorded_seller_offer_mode(
     configured: Option<bool>,
 ) -> Result<Option<bool>> {
     let tc = tc.to_owned();
-    let rows = chain.raw_resting_sell_orders_for_tc(&tc).await?;
+    let (rows, snapshot) = dexdo::seller::retry_seller_read(&tc, || async {
+        let rows = chain.raw_resting_sell_orders_for_tc(&tc).await?;
+        let snapshot = chain.deal_snapshot(&tc).await?;
+        Ok((rows, snapshot))
+    })
+    .await?;
     // Read the funded state after the book so a match that consumed the row takes precedence.
-    if let Some(snapshot) = chain.deal_snapshot(&tc).await? {
+    if let Some(snapshot) = snapshot {
         if snapshot.state.funded && !snapshot.state.is_stopped() {
             return Ok(Some(snapshot.subscription.is_subscription()));
         }
@@ -2634,7 +2808,11 @@ async fn recorded_seller_offer_mode(
         // inspect_seller_offer still validates the entire row, including uniqueness and flags.
         return Ok(Some(row.flags & dexdo_core::order_flags::SUBSCRIPTION != 0));
     }
-    Ok(dexdo::seller::read_seller_offer_mode(cursor, &tc)?.or(configured))
+    Ok(dexdo::seller::retry_seller_read(&tc, || async {
+        dexdo::seller::read_seller_offer_mode(cursor, &tc)
+    })
+    .await?
+    .or(configured))
 }
 
 /// A stale launcher manifest can name a completed TC. Prefer a paid deal already in the
@@ -2677,9 +2855,12 @@ async fn seller_has_startup_obligation(
     chain: &dyn dexdo_core::ChainBackend,
     tc: &dexdo_core::TokenContract,
 ) -> Result<bool> {
-    Ok(chain.has_pending_sell_offer(tc).await?
-        || chain.read_openable_match_now(tc).await?.is_some()
-        || !chain.raw_resting_sell_orders_for_tc(tc).await?.is_empty())
+    dexdo::seller::retry_seller_read(tc, || async {
+        Ok(chain.has_pending_sell_offer(tc).await?
+            || chain.read_openable_match_now(tc).await?.is_some()
+            || !chain.raw_resting_sell_orders_for_tc(tc).await?.is_empty())
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -2716,12 +2897,67 @@ struct LoadedSellerPoolDeals {
     pending_provisions: std::collections::HashMap<String, String>,
 }
 
+/// Check the saved handoffs even when an intermediate TC no longer needs a serving task.
+fn validate_seller_replacement_lineage(
+    initial: &SellerPoolDeal,
+    context: &SellerPoolContext<'_>,
+    markets: &std::collections::HashMap<String, dexdo_core::MarketManifest>,
+) -> Result<()> {
+    let owner = context.for_deal(initial).note_addr;
+    let model = initial
+        .market
+        .as_ref()
+        .map_or(context.frame_model, |market| &market.frame_model);
+    let mut token_contract = initial.cfg.token_contract.clone();
+    let mut cursor = initial.watch.cursor_path.clone();
+    let mut terms = (initial.cfg.price_per_tick, initial.cfg.max_ticks);
+    let mut visited = std::collections::HashSet::new();
+    loop {
+        if !visited.insert(deals::normalize_addr(&token_contract)) {
+            return Err(dexdo_core::MarketIdentityMismatch::new(format!(
+                "seller replacement lineage contains a cycle at {}",
+                display_token_contract(&token_contract)
+            ))
+            .into());
+        }
+        let Some(fill) = dexdo::seller::read_seller_fill_lineage(&cursor, &token_contract)? else {
+            return Ok(());
+        };
+        if terms != (fill.price_per_tick, fill.offered_ticks) {
+            return Err(dexdo_core::MarketIdentityMismatch::new(format!(
+                "seller replacement lineage terms disagree with parent {}",
+                display_token_contract(&token_contract)
+            ))
+            .into());
+        }
+        let Some(linked) = fill.replacement_token_contract.as_ref() else {
+            return Ok(());
+        };
+        let market = markets.get(&deals::normalize_addr(linked)).ok_or_else(|| anyhow::anyhow!(
+            "seller replacement lineage links {} to {}, but no matching deal handle carries its market; recovery is unknown",
+            display_token_contract(&token_contract), display_token_contract(linked),
+        ))?;
+        ensure_residual_market_identity(
+            market,
+            model,
+            owner,
+            fill.replacement_nonce
+                .expect("validated linked fill has a nonce"),
+            fill.price_per_tick,
+            fill.residual_ticks,
+        )?;
+        token_contract = market.token_contract.clone();
+        cursor = seller_watch_cursor_path(context.deals_dir, &token_contract)?;
+        terms = (fill.price_per_tick, fill.residual_ticks);
+    }
+}
+
 async fn load_seller_pool_deals_with_scope<F>(
     context: &SellerPoolContext<'_>,
-    mut initial: SellerPoolDeal,
+    initial: SellerPoolDeal,
     mock_token_count: u64,
     retained_deals: Option<&std::collections::HashSet<String>>,
-    mut records: std::collections::HashMap<String, SellerMarketHandle>,
+    records: std::collections::HashMap<String, SellerMarketHandle>,
     configured: (&str, bool),
     mut backend_for_market: F,
 ) -> Result<LoadedSellerPoolDeals>
@@ -2733,8 +2969,81 @@ where
         dexdo::seller::UpstreamConfig,
     )>,
 {
+    loop {
+        let result = load_seller_pool_deals_once(
+            context,
+            initial.clone(),
+            mock_token_count,
+            retained_deals,
+            records.clone(),
+            configured,
+            &mut backend_for_market,
+        )
+        .await;
+        match result {
+            Err(error) if dexdo::seller::recoverable_seller_read(&error) => {
+                dexdo::telemetry::seller_external_call_failed(
+                    &initial.cfg.token_contract,
+                    "restore",
+                    &error,
+                );
+                tracing::warn!(%error, "seller pool restore is waiting for its existing deal reads or storage");
+                tokio::time::sleep(
+                    dexdo_core::params::ClaimConfirmationParams::canonical().poll_interval,
+                )
+                .await;
+            }
+            result => return result,
+        }
+    }
+}
+
+async fn load_seller_pool_deals_once<F>(
+    context: &SellerPoolContext<'_>,
+    mut initial: SellerPoolDeal,
+    mock_token_count: u64,
+    retained_deals: Option<&std::collections::HashSet<String>>,
+    mut records: std::collections::HashMap<String, SellerMarketHandle>,
+    configured: (&str, bool),
+    backend_for_market: &mut F,
+) -> Result<LoadedSellerPoolDeals>
+where
+    F: FnMut(
+        &dexdo_core::MarketManifest,
+    ) -> Result<(
+        Arc<dyn dexdo_core::ChainBackend>,
+        dexdo::seller::UpstreamConfig,
+    )>,
+{
     let deals_dir = deals::resolve_deals_dir(context.deals_dir)?;
     let explicit_initial_market = initial.market.take();
+
+    // This index only decides which historical identities must be retained. Invalid cursors
+    // still take their existing per-deal error path; they do not stop unrelated paid service.
+    let mut linked_successors = std::collections::HashSet::new();
+    for record in records.values() {
+        let tc = &record.market.token_contract;
+        if let Some(linked) = dexdo::seller::read_seller_fill_lineage(
+            &seller_watch_cursor_path(context.deals_dir, tc)?,
+            tc,
+        )
+        .ok()
+        .flatten()
+        .and_then(|fill| fill.replacement_token_contract)
+        {
+            linked_successors.insert(deals::normalize_addr(&linked));
+        }
+    }
+    if let Some(linked) = dexdo::seller::read_seller_fill_lineage(
+        &initial.watch.cursor_path,
+        &initial.cfg.token_contract,
+    )
+    .ok()
+    .flatten()
+    .and_then(|fill| fill.replacement_token_contract)
+    {
+        linked_successors.insert(deals::normalize_addr(&linked));
+    }
 
     let initial_key = deals::normalize_addr(&initial.cfg.token_contract);
     let mut initial_record = records.remove(&initial_key);
@@ -2855,14 +3164,32 @@ where
             unavailable => {
                 let fill =
                     dexdo::seller::read_seller_fill_lineage(&cursor_path, &market.token_contract)?;
-                if fill
-                    .as_ref()
-                    .and_then(|fill| fill.replacement_token_contract.as_ref())
-                    .is_some()
+                if !linked_successors.contains(&key)
+                    && fill
+                        .as_ref()
+                        .and_then(|fill| fill.replacement_token_contract.as_ref())
+                        .is_some()
                 {
                     continue;
                 }
                 match unavailable {
+                    Ok(None) if linked_successors.contains(&key) && fill.is_some() => {
+                        if !matches!(
+                            chain.terminal_settlement(&market.token_contract).await,
+                            Ok(Some(_))
+                        ) {
+                            tracing::warn!(
+                                token_contract = %display_token_contract(&market.token_contract),
+                                "linked seller successor has no confirmed terminal settlement; residual recovery remains unknown"
+                            );
+                            continue;
+                        }
+                        // Retain its exact identity and any residual obligation. The pool does
+                        // not start a serving task for a confirmed terminal intermediate.
+                        terminal_residual = true;
+                        (price_per_tick, max_ticks)
+                    }
+                    Err(error) => return Err(error.into()),
                     Ok(None) if market.network == "mock" => (price_per_tick, max_ticks),
                     Ok(None) if fill.is_some() => {
                         let fill = fill.expect("the persisted seller fill was just observed");
@@ -2908,7 +3235,6 @@ where
                         );
                         continue;
                     }
-                    Err(error) => return Err(error.into()),
                     Ok(Some(_)) => unreachable!(),
                 }
             }
@@ -3025,14 +3351,27 @@ async fn admit_seller_startup_deals(
             capacity.working += 1;
             continue;
         }
-        let fill_observed = dexdo::seller::read_seller_fill_lineage(
-            &deal.watch.cursor_path,
-            &deal.cfg.token_contract,
-        )?
+        let fill_observed = dexdo::seller::retry_seller_read(&deal.cfg.token_contract, || async {
+            dexdo::seller::read_seller_fill_lineage(
+                &deal.watch.cursor_path,
+                &deal.cfg.token_contract,
+            )
+        })
+        .await?
         .is_some();
-        let inspection =
-            dexdo::seller::inspect_seller_offer(deal.chain.as_ref(), &deal.cfg, Some(owner))
-                .await?;
+        if fill_observed
+            && matches!(
+                deal.chain.deal_state(&deal.cfg.token_contract).await,
+                Ok(None)
+            )
+        {
+            // A retained historical successor is not another occupied serving slot.
+            continue;
+        }
+        let inspection = dexdo::seller::retry_seller_read(&deal.cfg.token_contract, || async {
+            dexdo::seller::inspect_seller_offer(deal.chain.as_ref(), &deal.cfg, Some(owner)).await
+        })
+        .await?;
         if fill_observed || !matches!(inspection, dexdo::seller::SellerOfferInspection::Vacant) {
             capacity.working += 1;
         } else {
@@ -3320,19 +3659,22 @@ where
             display_token_contract(&deal.cfg.token_contract)
         );
     }
-    let inspection = match offer {
-        PoolStartupOffer::Resting(order_id) => {
-            dexdo::seller::SellerOfferInspection::Resting { order_id }
-        }
-        _ => {
-            dexdo::seller::inspect_seller_offer(
-                deal.chain.as_ref(),
-                &deal.cfg,
-                Some(context.note_addr),
-            )
-            .await?
-        }
-    };
+    let inspection = dexdo::seller::retry_seller_read(&deal.cfg.token_contract, || async {
+        Ok(match offer {
+            PoolStartupOffer::Resting(order_id) => {
+                dexdo::seller::SellerOfferInspection::Resting { order_id }
+            }
+            _ => {
+                dexdo::seller::inspect_seller_offer(
+                    deal.chain.as_ref(),
+                    &deal.cfg,
+                    Some(context.note_addr),
+                )
+                .await?
+            }
+        })
+    })
+    .await?;
     if deal.market.is_some() && !matches!(inspection, dexdo::seller::SellerOfferInspection::Funded)
     {
         dexdo::seller::persist_seller_offer_mode(
@@ -3411,6 +3753,9 @@ where
                 dexdo::seller::liveness::RestingStopReason::Shutdown => Err(anyhow::anyhow!(
                     "seller pool startup interrupted by shutdown"
                 )),
+                dexdo::seller::liveness::RestingStopReason::OfferPost(error) => {
+                    Err(dexdo_core::ChainError::Chain(error).into())
+                }
                 reason => Err(anyhow::anyhow!(
                     "seller pool startup stopped for {}: reason={reason:?}; \
                      cancellation_disposition={disposition}",
@@ -3676,15 +4021,31 @@ async fn unaccounted_owner_fill_note(
     chain: &dyn dexdo_core::ChainBackend,
     token_contract: &dexdo_core::TokenContract,
 ) -> Option<dexdo_core::DexdoError> {
-    match chain.deal_state(token_contract).await {
-        Ok(None) => {
+    let state = loop {
+        match chain.deal_state(token_contract).await {
+            Ok(state) => break state,
+            Err(error) => {
+                dexdo::telemetry::seller_external_call_failed(
+                    token_contract,
+                    "owner_fills",
+                    &error,
+                );
+                tokio::time::sleep(
+                    dexdo_core::params::ClaimConfirmationParams::canonical().poll_interval,
+                )
+                .await;
+            }
+        }
+    };
+    match state {
+        None => {
             tracing::warn!(
                 token_contract = %display_token_contract(token_contract),
                 "seller owner fill skipped: TokenContract no longer answers getState, so its settled deal is closed and gone"
             );
             None
         }
-        Ok(Some(state)) if state.is_stopped() => {
+        Some(state) if state.is_stopped() => {
             tracing::warn!(
                 token_contract = %display_token_contract(token_contract),
                 tokens_final = state.tokens_final,
@@ -3692,15 +4053,7 @@ async fn unaccounted_owner_fill_note(
             );
             None
         }
-        Ok(Some(_)) => Some(unknown_owner_fill_note(token_contract)),
-        Err(error) => {
-            tracing::warn!(
-                token_contract = %display_token_contract(token_contract),
-                %error,
-                "seller owner fill terminal check failed; keeping the unaccounted fill fatal"
-            );
-            Some(unknown_owner_fill_note(token_contract))
-        }
+        Some(_) => Some(unknown_owner_fill_note(token_contract)),
     }
 }
 
@@ -3814,21 +4167,34 @@ async fn admit_pool_deal(
 ) {
     let outcome = async {
         let context = context.for_deal(&deal);
-        save_pool_deal_handle(&context, &deal)?;
+        let save = dexdo::seller::retry_seller_read(&deal.cfg.token_contract, || std::future::ready(save_pool_deal_handle(&context, &deal)));
+        tokio::pin!(save);
+        tokio::select! {
+            biased;
+            result = &mut save => result?,
+            _ = stop.wait_for(|stopped| *stopped) => bail!("seller pool startup interrupted by shutdown during durable handle recovery"),
+        }
         let shutdown = async {
             let _ = stop.wait_for(|stopped| *stopped).await;
         }
         .fuse();
         tokio::pin!(shutdown);
-        prepare_pool_deal_from_inspection(
-            seller,
-            &deal,
-            &context,
-            offer,
-            shutdown.as_mut(),
-            &mut false,
-        )
-        .await
+        let mut shutdown_requested = false;
+        loop {
+            let result = prepare_pool_deal_from_inspection(
+                seller, &deal, &context, offer, shutdown.as_mut(), &mut shutdown_requested,
+            ).await;
+            match result {
+                Err(error) if !shutdown_requested && dexdo::seller::recoverable_seller_read(&error) => {
+                    dexdo::telemetry::seller_external_call_failed(&deal.cfg.token_contract, "startup", &error);
+                    tokio::select! {
+                        _ = shutdown.as_mut() => bail!("seller pool startup recovery interrupted by shutdown"),
+                        _ = tokio::time::sleep(dexdo_core::params::ClaimConfirmationParams::canonical().poll_interval) => {},
+                    }
+                }
+                result => return result,
+            }
+        }
     }
     .await;
     (deal, parent, outcome)
@@ -3953,6 +4319,7 @@ where
     let mut known_nonces =
         std::collections::HashMap::<String, std::collections::HashMap<u64, SellerPoolDeal>>::new();
     let mut service_started_tcs = std::collections::HashSet::new();
+    let mut terminal_tcs = std::collections::HashSet::new();
     let mut capacity_deals = std::collections::HashMap::new();
     let mut first_error = None;
     // findings that are consequences of another failure. They never win the `first_error`
@@ -4002,6 +4369,10 @@ where
             &deal.cfg.token_contract,
         ) {
             Ok(fill) => fill,
+            Err(error) if dexdo::seller::recoverable_seller_read(&error) => {
+                recoveries.push((deal, PoolStartupOffer::Inspect));
+                continue;
+            }
             Err(error) => {
                 tracing::error!(
                     token_contract = %display_token_contract(&deal.cfg.token_contract),
@@ -4030,29 +4401,26 @@ where
         let state = match deal.chain.deal_state(&deal.cfg.token_contract).await {
             Ok(state) => state,
             Err(error) => {
-                dexdo::telemetry::register(
+                dexdo::telemetry::seller_external_call_failed(
                     &deal.cfg.token_contract,
-                    deal.market
-                        .as_ref()
-                        .map(|market| market.frame_model.as_str())
-                        .unwrap_or("mock"),
+                    "read",
+                    &error,
                 );
-                dexdo::telemetry::offer_event(&deal.cfg.token_contract, "isolated");
-                tracing::error!(
-                    token_contract = %display_token_contract(&deal.cfg.token_contract),
-                    %error,
-                    "seller pool isolated deal state read failure"
-                );
-                first_error.get_or_insert_with(|| {
-                    anyhow::anyhow!(
-                        "seller deal {} state read failed: {error}",
-                        display_token_contract(&deal.cfg.token_contract)
-                    )
-                });
+                tracing::warn!(token_contract = %display_token_contract(&deal.cfg.token_contract), %error,
+                    "seller retained startup inspection for automatic recovery");
+                recoveries.push((
+                    deal,
+                    if observed {
+                        PoolStartupOffer::Matched
+                    } else {
+                        PoolStartupOffer::Inspect
+                    },
+                ));
                 continue;
             }
         };
         if state.is_none() && observed {
+            terminal_tcs.insert(deals::normalize_addr(&deal.cfg.token_contract));
             dexdo::telemetry::deal_settled(&deal.cfg.token_contract);
             dexdo::telemetry::confirmed_offer_absent(&deal.cfg.token_contract, metric_model);
             let fill = fill.expect("the terminal seller fill was just observed");
@@ -4102,9 +4470,16 @@ where
             Ok(Some(order_id)) => recoveries.push((deal, PoolStartupOffer::Resting(order_id))),
             Ok(None) => candidates.push((deal, PoolStartupOffer::Inspect)),
             Err(error) => {
-                tracing::error!(token_contract = %display_token_contract(&deal.cfg.token_contract),
-                    %error, "seller pool could not inspect startup offer");
-                first_error.get_or_insert(error);
+                if dexdo::seller::recoverable_seller_read(&error) {
+                    dexdo::telemetry::seller_external_call_failed(
+                        &deal.cfg.token_contract,
+                        "read",
+                        &error,
+                    );
+                    recoveries.push((deal, PoolStartupOffer::Inspect));
+                } else {
+                    return Err(error);
+                }
             }
         }
     }
@@ -4114,46 +4489,25 @@ where
             "seller pool has {candidate_count} active/resting deals, exceeding policy seller.max_open_deals={max_open_deals}",
         );
     }
+    // Natural idle requires one successfully processed history batch from every owner/book.
+    let mut initial_owner_audits = owner_books.len();
     let mut owner_fill_reads = futures::stream::SelectAll::new();
     for owner_fill_chain in owner_books.into_values() {
-        let mut cursor = MatchWatchCursor::new(0);
-        match owner_fill_chain
-            .poll_seller_fills(seller.signing_note(owner_fill_chain.as_ref()), &mut cursor)
-            .await
-        {
-            Ok(fills) => {
-                for fill in fills {
-                    if known_tcs.contains(&deals::normalize_addr(&fill.token_contract))
-                        || !noted_owner_fills.insert(deals::normalize_addr(&fill.token_contract))
-                    {
-                        continue;
-                    }
-                    if let Some(note) =
-                        unaccounted_owner_fill_note(owner_fill_chain.as_ref(), &fill.token_contract)
-                            .await
-                    {
-                        cascade_notes.push(note);
-                        break;
-                    }
-                }
-            }
-            Err(error) => {
-                tracing::warn!(%error, "seller owner fill discovery failed; retrying");
-                first_error.get_or_insert_with(|| {
-                    anyhow::anyhow!("seller owner fill discovery failed: {error}")
-                });
-            }
-        }
+        let cursor = MatchWatchCursor::new(0);
         let mut timer = tokio::time::interval(DEFAULT_MATCH_POLL_INTERVAL);
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         owner_fill_reads.push(Box::pin(futures::stream::unfold(
-            (owner_fill_chain, cursor, timer),
-            |(chain, mut cursor, mut timer)| async move {
+            (owner_fill_chain, cursor, timer, false),
+            |(chain, mut cursor, mut timer, audited)| async move {
                 timer.tick().await;
                 let result = chain
                     .poll_seller_fills(seller.signing_note(chain.as_ref()), &mut cursor)
                     .await;
-                Some(((chain.clone(), result), (chain, cursor, timer)))
+                let initial_audit = !audited && result.is_ok();
+                Some((
+                    (chain.clone(), result, initial_audit),
+                    (chain, cursor, timer, audited || initial_audit),
+                ))
             },
         )));
     }
@@ -4175,14 +4529,30 @@ where
     let mut admissions = tokio_stream::wrappers::UnboundedReceiverStream::new(admission_rx);
     let (owner_outputs, mut owner_results) = tokio::sync::mpsc::unbounded_channel();
     let has_owner_reads = !owner_fill_reads.is_empty();
+    let (owner_check_tx, mut owner_check_inputs) = tokio::sync::mpsc::unbounded_channel::<(
+        Arc<dyn dexdo_core::ChainBackend>,
+        dexdo_core::TokenContract,
+    )>();
+    let (owner_check_outputs, mut owner_check_results) = tokio::sync::mpsc::unbounded_channel();
     let mut owner_stop = stop_rx.clone();
     let owner_driver = async move {
+        let mut checks = futures::stream::FuturesUnordered::new();
         loop {
             tokio::select! {
                 biased;
                 _ = owner_outputs.closed() => break,
                 _ = owner_stop.wait_for(|stopped| *stopped) => break,
-                fills = owner_fill_reads.next() => {
+                request = owner_check_inputs.recv() => {
+                    let Some((chain, tc)) = request else { break; };
+                    checks.push(async move {
+                        let note = unaccounted_owner_fill_note(chain.as_ref(), &tc).await;
+                        (tc, note)
+                    });
+                }
+                note = checks.next(), if !checks.is_empty() => {
+                    if owner_check_outputs.send(note.expect("an owner check was in flight")).is_err() { break; }
+                }
+                fills = owner_fill_reads.next(), if has_owner_reads => {
                     let Some(fills) = fills else { break; };
                     if owner_outputs.send(fills).is_err() { break; }
                 }
@@ -4194,6 +4564,7 @@ where
         let mut candidates = recoveries.into_iter().chain(candidates);
         let mut admission_count = 0usize;
         let mut watch_count = 0usize;
+        let mut owner_check_count = 0usize;
         let mut gateway_poll =
             tokio::time::interval(SellerLivenessParams::canonical().gateway_task_poll);
         gateway_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -4304,6 +4675,17 @@ where
                         display_token_contract(&current.cfg.token_contract)
                     )
                 })?;
+                if fill.replacement_token_contract.is_some() {
+                    let mut markets = seller_market_manifests(context.deals_dir, context.note_addr)?;
+                    // A linked TC already loaded under another note is an ownership mismatch.
+                    for market in capacity_deals.values().filter_map(|deal| deal.market.as_ref()) {
+                        if deals::normalize_addr(&market.seller_note) != deals::normalize_addr(context.note_addr) {
+                            markets.entry(deals::normalize_addr(&market.token_contract))
+                                .or_insert_with(|| market.clone());
+                        }
+                    }
+                    validate_seller_replacement_lineage(&current, &context, &markets)?;
+                }
                 // Same 4.0.33 terminal read as `plan_opened_deal`: `None` here is the filled deal's
                 // TokenContract already gone, not an unreadable one. Every other unreadable answer
                 // stays fatal.
@@ -4449,7 +4831,14 @@ where
                         )?;
                     }
                     let service_key = deals::normalize_addr(&known.cfg.token_contract);
-                    if !service_started_tcs.contains(&service_key) {
+                    if terminal_tcs.contains(&service_key) {
+                        println!(
+                            "seller_residual_recovered parent={} successor={} outcome=confirmed_terminal",
+                            display_token_contract(&current.cfg.token_contract),
+                            display_token_contract(&known.cfg.token_contract),
+                        );
+                        let _ = std::io::stdout().flush();
+                    } else if !service_started_tcs.contains(&service_key) {
                         let observed = dexdo::seller::read_seller_fill_lineage(
                             &known.watch.cursor_path, &known.cfg.token_contract,
                         )?.is_some();
@@ -4462,6 +4851,28 @@ where
                     } else {
                         super::support::clear_provision_pending_if_present(context.deals_dir, market)?;
                     }
+                    return Ok(());
+                }
+                if let Some(linked) = fill.replacement_token_contract.as_deref() {
+                    // A durable link never authorizes replaying provision, including when an
+                    // operator retired its unsold child or its recovery records are unavailable.
+                    if dexdo::seller::seller_unsold_is_retired(
+                        &seller_watch_cursor_path(context.deals_dir, linked)?, &linked.to_owned(),
+                    )? {
+                        println!(
+                            "seller_residual_recovered parent={} successor={} outcome=unsold_retired",
+                            display_token_contract(&current.cfg.token_contract), display_token_contract(linked),
+                        );
+                        let _ = std::io::stdout().flush();
+                        return Ok(());
+                    }
+                    // The validated durable link still accounts for this residual. Missing
+                    // terminal history must not stop paid peers or authorize another provision.
+                    tracing::warn!(
+                        parent = %display_token_contract(&current.cfg.token_contract),
+                        successor = %display_token_contract(linked),
+                        "seller residual recovery remains unknown; saved link retained without repeating provision"
+                    );
                     return Ok(());
                 }
                 let (market, chain) = provisioner(
@@ -4573,7 +4984,14 @@ where
             }
             .await;
                 if let Err(error) = replacement_result {
-                    if residual_recovery_is_durable(&error, &current, &context) {
+                    if dexdo::seller::recoverable_seller_read(&error)
+                        || residual_recovery_is_durable(&error, &current, &context)
+                    {
+                        dexdo::telemetry::seller_external_call_failed(
+                            &current.cfg.token_contract,
+                            "provision",
+                            &error,
+                        );
                         tracing::warn!(
                             token_contract = %display_token_contract(&current.cfg.token_contract),
                             %error,
@@ -4582,12 +5000,8 @@ where
                         reconciliation_pending.push_back(current);
                         break;
                     }
-                    tracing::error!(
-                        token_contract = %display_token_contract(&current.cfg.token_contract),
-                        %error,
-                        "seller pool isolated residual provision failure"
-                    );
-                    first_error.get_or_insert(error);
+                    stop_error = Some(error);
+                    continue 'pool;
                 }
                 if *shutdown_requested {
                     stopped_by_operator = true;
@@ -4598,6 +5012,8 @@ where
 
             if admission_count == 0
                 && watch_count == 0
+                && owner_check_count == 0
+                && initial_owner_audits == 0
                 && active.is_empty()
                 && terminal_receipts.is_empty()
                 && pending.is_empty()
@@ -4607,6 +5023,39 @@ where
             }
             tokio::select! {
                 biased;
+                note = owner_check_results.recv(), if !stopping && has_owner_reads => {
+                    if let Some((tc, note)) = note {
+                        owner_check_count -= 1;
+                        if let Some(note) = note.filter(|_| !known_tcs.contains(&deals::normalize_addr(&tc))) {
+                            tracing::error!(error = %note, "seller pool found an unaccounted owner fill");
+                            cascade_notes.push(note);
+                        }
+                    }
+                }
+                fills = owner_results.recv(), if !stopping && has_owner_reads => {
+                    let (owner_fill_chain, result, initial_audit) = fills.expect("owner discovery streams do not end");
+                    match result {
+                        Ok(fills) => {
+                            if initial_audit { initial_owner_audits -= 1; }
+                            for fill in fills {
+                                if known_tcs.contains(&deals::normalize_addr(&fill.token_contract))
+                                    || !noted_owner_fills
+                                        .insert(deals::normalize_addr(&fill.token_contract))
+                                {
+                                    continue;
+                                }
+                                owner_check_tx.send((owner_fill_chain.clone(), fill.token_contract))
+                                    .expect("seller owner read driver is live");
+                                owner_check_count += 1;
+                                tokio::task::yield_now().await;
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "seller owner fill discovery failed; retrying");
+                            dexdo::telemetry::seller_external_call_failed("", "owner_fills", &error);
+                        }
+                    }
+                }
                 admitted = admissions.next(), if admission_count != 0 => {
                     let (deal, parent, outcome) = admitted.expect("admission in flight");
                     admission_count -= 1;
@@ -4634,17 +5083,20 @@ where
                             }
                         }
                         Err(error) => {
-                            seller.state.unregister_stream(&deal.cfg.token_contract);
+                            if !stopping && dexdo::seller::recoverable_seller_read(&error) {
+                                dexdo::telemetry::seller_external_call_failed(&deal.cfg.token_contract, "startup", &error);
+                                admission_count += 1;
+                                admission_tx.send(admit_pool_deal(seller, context, deal, PoolStartupOffer::Inspect, parent, stop_rx.clone()))
+                                    .expect("seller read driver is live");
+                                continue;
+                            }
                             if let Some(parent) = parent {
                                 if !stopping && residual_recovery_is_durable(&error, &parent, &deal_context) {
                                     reconciliation_pending.push_back(parent);
                                     continue;
                                 }
                             }
-                            dexdo::telemetry::offer_event(&deal.cfg.token_contract, "isolated");
-                            tracing::error!(token_contract = %display_token_contract(&deal.cfg.token_contract),
-                                %error, "seller pool isolated deal startup failure");
-                            first_error.get_or_insert(error);
+                            stop_error = Some(error);
                             continue;
                         }
                     };
@@ -4675,48 +5127,6 @@ where
                         "seller pool shutdown could not reconcile an in-flight SELL admission"
                     ));
                     break 'pool;
-                }
-                fills = owner_results.recv(), if !stopping && has_owner_reads => {
-                    let (owner_fill_chain, result) = fills.expect("owner discovery streams do not end");
-                    match result {
-                        Ok(fills) => {
-                            for fill in fills {
-                                if known_tcs.contains(&deals::normalize_addr(&fill.token_contract))
-                                    || !noted_owner_fills
-                                        .insert(deals::normalize_addr(&fill.token_contract))
-                                {
-                                    continue;
-                                }
-                                let note = tokio::select! {
-                                    biased;
-                                    _ = shutdown.as_mut() => {
-                                        *shutdown_requested = true;
-                                        stopped_by_operator = true;
-                                        // Reconcile an in-flight admission before the bounded drain.
-                                        continue 'pool;
-                                    }
-                                    note = unaccounted_owner_fill_note(
-                                        owner_fill_chain.as_ref(),
-                                        &fill.token_contract,
-                                    ) => note,
-                                };
-                                if let Some(note) = note {
-                                    tracing::error!(
-                                        error = %note,
-                                        "seller pool isolated unknown owner fill"
-                                    );
-                                    cascade_notes.push(note);
-                                    break;
-                                }
-                            }
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, "seller owner fill discovery failed; retrying");
-                            first_error.get_or_insert_with(|| {
-                                anyhow::anyhow!("seller owner fill discovery failed: {error}")
-                            });
-                        }
-                    }
                 }
                 filled = fill_rx.recv(), if !stopping => {
                     let Some(deal) = filled else {
@@ -4765,15 +5175,22 @@ where
                     let outcome = match outcome {
                         Ok(outcome) => outcome,
                         Err(error) => {
-                            dexdo::telemetry::register(&deal.cfg.token_contract, deal.market.as_ref().map(|market|market.frame_model.as_str()).unwrap_or("mock"));
-                            dexdo::telemetry::offer_event(&deal.cfg.token_contract, "isolated");
-                            tracing::error!(
-                                token_contract = %display_token_contract(&deal.cfg.token_contract),
-                                %error,
-                                "seller pool isolated deal watch/open failure"
-                            );
-                            seller.state.unregister_stream(&deal.cfg.token_contract);
-                            first_error.get_or_insert(error);
+                            if dexdo::seller::recoverable_seller_read(&error) {
+                                dexdo::telemetry::seller_external_call_failed(&deal.cfg.token_contract, "watch", &error);
+                                if let Some(entry) = resting_entry {
+                                    resting.insert(deal.cfg.token_contract.clone(), entry);
+                                }
+                                tokio::time::sleep(dexdo_core::params::ClaimConfirmationParams::canonical().poll_interval).await;
+                                watch_count += 1;
+                                let pending_owner = current_identity.is_none().then(|| context.for_deal(&deal).note_addr.to_owned());
+                                watch_tx.send(watch_pool_deal(seller, deal, current_identity, pending_owner, fill_tx.clone(), context.advertise_probe, stop_rx.clone()))
+                                    .expect("seller read driver is live");
+                                continue;
+                            }
+                            if let Some(entry) = resting_entry {
+                                resting.insert(deal.cfg.token_contract.clone(), entry);
+                            }
+                            stop_error = Some(error);
                             continue;
                         }
                     };
@@ -4802,22 +5219,38 @@ where
                             );
                             let _ = std::io::stdout().flush();
                             let deal_context = SellerPoolContext { gateway_advertise: gateway, ..context };
-                            if let Err(error) = save_pool_deal_handle(&deal_context, &deal) {
-                                seller.state.unregister_stream(&deal.cfg.token_contract);
-                                first_error.get_or_insert(error);
-                                continue;
+                            let save = dexdo::seller::retry_seller_read(&deal.cfg.token_contract, || std::future::ready(save_pool_deal_handle(&deal_context, &deal)));
+                            tokio::pin!(save);
+                            tokio::select! {
+                                biased;
+                                result = &mut save => if let Err(error) = result {
+                                    seller.state.unregister_stream(&deal.cfg.token_contract);
+                                    first_error.get_or_insert(error);
+                                    continue;
+                                },
+                                _ = shutdown.as_mut() => {
+                                    *shutdown_requested = true;
+                                    continue 'pool;
+                                }
                             }
                             match plan {
                                 OpenedDealPlan::Disputed => {
-                                    if let Err(error) = apply_confirmed_seller_dispute(
-                                        deal.chain.as_ref(),
-                                        &deal.cfg.token_contract,
-                                        seller_policy,
-                                        "pre-advance",
-                                    ).await {
-                                        first_error.get_or_insert(error);
+                                    if seller_policy.dispute_against_me == policy::SellerDisputeAgainstMeAction::Hold {
+                                        if let Err(error) = apply_confirmed_seller_dispute(deal.chain.as_ref(), &deal.cfg.token_contract, seller_policy, "pre-advance").await {
+                                            first_error.get_or_insert(error);
+                                        }
+                                        seller.state.unregister_stream(&deal.cfg.token_contract);
+                                        continue;
                                     }
-                                    seller.state.unregister_stream(&deal.cfg.token_contract);
+                                    let tc = deal.cfg.token_contract.clone();
+                                    let chain = deal.chain.clone();
+                                    let delivery = seller.state.delivery(&tc);
+                                    let seller_policy = seller_policy.clone();
+                                    active.spawn(async move {
+                                        let result = apply_confirmed_seller_dispute(chain.as_ref(), &tc, &seller_policy, "pre-advance")
+                                            .await.map(|_| 0).map_err(|error| dexdo_core::ChainError::Chain(format!("{error:#}")));
+                                        (tc, chain, delivery, true, result)
+                                    });
                                 }
                                 OpenedDealPlan::RetireSettled => {
                                     dexdo::telemetry::deal_settled(&deal.cfg.token_contract);
@@ -4991,13 +5424,32 @@ where
                 }
                 joined = active.join_next(), if !stopping && !active.is_empty() => {
                     if let Some(joined) = joined {
-                        let _ = record_advance_result(
-                            seller,
-                            joined,
-                            &mut terminal_receipts,
-                            seller_policy,
-                            &mut first_error,
-                        ).await;
+                        let pending = match record_advance_result(
+                            seller, joined, &mut terminal_receipts, seller_policy, &mut first_error,
+                        ).await {
+                            Ok(pending) => pending,
+                            Err(error) => { stop_error = Some(error); continue; }
+                        };
+                        if let Some(pending) = pending {
+                            let policy = seller_policy.clone();
+                            active.spawn(async move {
+                                tokio::time::sleep(dexdo_core::params::ClaimConfirmationParams::canonical().poll_interval).await;
+                                let (tc, chain, delivery, terminal_expected, result) = pending;
+                                if result.as_ref().is_err_and(|error| !is_err_not_open(error))
+                                    && policy.dispute_against_me == policy::SellerDisputeAgainstMeAction::ReleaseIfClean {
+                                    match chain.deal_state(&tc).await {
+                                        Ok(Some(state)) if state.disputed => {
+                                            let released = apply_confirmed_seller_dispute(chain.as_ref(), &tc, &policy, "advance-error")
+                                                .await.map(|_| 0).map_err(|error| dexdo_core::ChainError::Chain(format!("{error:#}")));
+                                            return (tc, chain, delivery, true, released);
+                                        }
+                                        Err(error) => dexdo::telemetry::seller_external_call_failed(&tc, "settlement_read", &error),
+                                        _ => {},
+                                    }
+                                }
+                                (tc, chain, delivery, terminal_expected, result)
+                            });
+                        }
                     }
                 }
                 joined = terminal_receipts.join_next(), if !stopping && !terminal_receipts.is_empty() => {
@@ -5019,6 +5471,12 @@ where
             }
         }
 
+        tokio::task::yield_now().await;
+        while let Ok((tc, note)) = owner_check_results.try_recv() {
+            if !known_tcs.contains(&deals::normalize_addr(&tc)) {
+                cascade_notes.extend(note);
+            }
+        }
         stop_tx.send_replace(true);
         drop(admission_tx);
         drop(admissions);
@@ -5099,7 +5557,11 @@ where
         if owns_gateway {
             seller.server_task.abort();
         }
-        if stopped_by_operator && first_error.is_none() && cascade_notes.is_empty() {
+        if stopped_by_operator
+            && stop_error.is_none()
+            && first_error.is_none()
+            && cascade_notes.is_empty()
+        {
             emit_seller_shutdown_event(&primary_token_contract);
             return Ok(());
         }
@@ -5138,6 +5600,10 @@ fn no_model_named(args: &SellerArgs) -> anyhow::Error {
     }
 }
 
+#[cfg(test)]
+#[path = "seller_first_output_2297_tests.rs"]
+mod first_output_2297_tests;
+
 fn seller_upstream(
     args: &SellerArgs,
     model_name: Option<&str>,
@@ -5157,16 +5623,20 @@ fn seller_upstream(
     let models = dexdo::seller::ModelsConfig::load(&args.models)?;
     let model = models.get(name)?;
     model.require_api_key_present()?;
+    let first_output_timeout =
+        std::time::Duration::from_secs(args.provider_stream_first_output_timeout.get());
+    let response_timeout =
+        std::time::Duration::from_secs(args.provider_non_stream_response_timeout.get());
     Ok(if dexdo::seller::AnthropicConfig::supports(model) {
-        dexdo::seller::UpstreamConfig::Anthropic(dexdo::seller::AnthropicConfig::from_model(
-            model,
-            claimed_frame_model,
-        ))
+        let mut config = dexdo::seller::AnthropicConfig::from_model(model, claimed_frame_model);
+        config.first_output_timeout = first_output_timeout;
+        config.response_timeout = response_timeout;
+        dexdo::seller::UpstreamConfig::Anthropic(config)
     } else {
-        dexdo::seller::UpstreamConfig::OpenAi(dexdo::seller::OpenAiConfig::from_model(
-            model,
-            claimed_frame_model,
-        ))
+        let mut config = dexdo::seller::OpenAiConfig::from_model(model, claimed_frame_model);
+        config.first_output_timeout = first_output_timeout;
+        config.response_timeout = response_timeout;
+        dexdo::seller::UpstreamConfig::OpenAi(config)
     })
 }
 
@@ -5321,11 +5791,17 @@ async fn run_seller_from_pool(
     let contracts = crate::cli::commands::manifest_path()?;
     if !args.mock.mock_chain {
         let real_chain = dexdo_core::RealChainBackend::connect(&contracts)?;
-        let records = seller_market_handle_records_matching(
-            args.deals_dir.as_deref(),
-            Some(real_chain.network()),
-            |_| true,
-        )?;
+        let records = seller_startup_read(
+            shutdown.as_mut(),
+            dexdo::seller::retry_seller_read(&token_contract, || {
+                std::future::ready(seller_market_handle_records_matching(
+                    args.deals_dir.as_deref(),
+                    Some(real_chain.network()),
+                    |_| true,
+                ))
+            }),
+        )
+        .await?;
         let selected_record = records.get(&deals::normalize_addr(&token_contract));
         let note_addr = match (selected_record, startup_market.as_ref()) {
             (Some(record), explicit) => {
@@ -5338,15 +5814,20 @@ async fn run_seller_from_pool(
             (None, None) => {
                 let address = dexdo_core::address::parse_chain_address(&token_contract)
                     .map_err(|error| anyhow::anyhow!("invalid seller TokenContract: {error}"))?;
-                real_chain
-                    .token_contract_seller_note(&address.into_chain())
-                    .await?
-                    .with_context(|| {
-                        format!(
-                            "no seller note for TokenContract {}",
-                            display_token_contract(&token_contract)
-                        )
-                    })?
+                let address = address.into_chain();
+                seller_startup_read(
+                    shutdown.as_mut(),
+                    dexdo::seller::retry_seller_read(&token_contract, || async {
+                        real_chain.token_contract_seller_note(&address).await
+                    }),
+                )
+                .await?
+                .with_context(|| {
+                    format!(
+                        "no seller note for TokenContract {}",
+                        display_token_contract(&token_contract)
+                    )
+                })?
             }
         };
         let primary_owner = deals::normalize_addr(&note_addr);
@@ -5398,30 +5879,43 @@ async fn run_seller_from_pool(
                 result = &mut reconciliation => result?,
             }
         }
-        let records = seller_market_handle_records_matching(
-            args.deals_dir.as_deref(),
-            Some(real_chain.network()),
-            |owner| keys.contains_key(owner),
-        )?;
+        let records = seller_startup_read(
+            shutdown.as_mut(),
+            dexdo::seller::retry_seller_read(&token_contract, || {
+                std::future::ready(seller_market_handle_records_matching(
+                    args.deals_dir.as_deref(),
+                    Some(real_chain.network()),
+                    |owner| keys.contains_key(owner),
+                ))
+            }),
+        )
+        .await?;
         // Keep the TLS identity at the gateway level so changing the startup note never rotates it.
         let primary_dir = seller_pool_dir(args.deals_dir.as_deref(), &note_addr)?;
         legacy_tls_dirs.sort_by_key(|dir| dir != &primary_dir);
         persistent_gateway_tls = Some(
-            seller_gateway_tls_for_startup(
-                args.deals_dir.as_deref(),
-                args.gateway_listen,
-                &gateway_advertise,
-                &legacy_tls_dirs,
-                &records,
-                async |tc| {
-                    let address = dexdo_core::address::parse_chain_address(tc)?.into_chain();
-                    read_open_seller_handover(
-                        tc,
-                        async || real_chain.token_contract_deal_state(&address).await,
-                        async || real_chain.read_handover(&address).await,
+            seller_startup_read(
+                shutdown.as_mut(),
+                dexdo::seller::retry_seller_read(&token_contract, || async {
+                    seller_gateway_tls_for_startup(
+                        args.deals_dir.as_deref(),
+                        args.gateway_listen,
+                        &gateway_advertise,
+                        &legacy_tls_dirs,
+                        &records,
+                        async |tc| {
+                            let address =
+                                dexdo_core::address::parse_chain_address(tc)?.into_chain();
+                            read_open_seller_handover(
+                                tc,
+                                async || real_chain.token_contract_deal_state(&address).await,
+                                async || real_chain.read_handover(&address).await,
+                            )
+                            .await
+                        },
                     )
                     .await
-                },
+                }),
             )
             .await?,
         );
@@ -5495,11 +5989,14 @@ async fn run_seller_from_pool(
     };
     if registry_policy.is_some() {
         let manifest = crate::cli::commands::manifest_path()?;
-        let registry_preload = preload_model_registry_policy(
-            RegistryRole::Seller,
-            registry_policy.as_ref(),
-            &manifest,
-        );
+        let registry_preload =
+            dexdo::seller::retry_seller_read_operation(&token_contract, "registry", || {
+                preload_model_registry_policy(
+                    RegistryRole::Seller,
+                    registry_policy.as_ref(),
+                    &manifest,
+                )
+            });
         tokio::pin!(registry_preload);
         tokio::select! {
             biased;
@@ -5551,7 +6048,10 @@ async fn run_seller_from_pool(
                 let _ = std::io::stdout().flush();
                 std::future::pending::<()>().await;
             }
-            chain.assert_note_can_post_sell_offer().await
+            dexdo::seller::retry_seller_note_check(&token_contract, || {
+                chain.assert_note_can_post_sell_offer()
+            })
+            .await
         };
         tokio::pin!(note_post_eligibility);
         tokio::select! {
@@ -5574,10 +6074,13 @@ async fn run_seller_from_pool(
     });
     let configured_owner = seller_owner.clone();
     let mut resumed_descendant = false;
-    let selected_retired = seller_unsold_is_retired_and_unfunded(
-        args.deals_dir.as_deref(),
-        &token_contract,
-        chain.as_ref(),
+    let selected_retired = seller_startup_read(
+        shutdown.as_mut(),
+        seller_unsold_is_retired_and_unfunded(
+            args.deals_dir.as_deref(),
+            &token_contract,
+            chain.as_ref(),
+        ),
     )
     .await?;
     if selected_retired && !recorded_anchor {
@@ -5589,14 +6092,30 @@ async fn run_seller_from_pool(
     // Terms come from the selected TC. If that lineage is already terminal, its persisted link or
     // reserved nonce may redirect startup to the exact same-note replacement handle.
     let selected_stopped = recorded_anchor
-        && chain
-            .deal_state(&token_contract)
-            .await?
-            .is_some_and(|state| state.is_stopped());
+        && seller_startup_read(
+            shutdown.as_mut(),
+            dexdo::seller::retry_seller_read(&token_contract, || async {
+                chain
+                    .deal_state(&token_contract)
+                    .await
+                    .map_err(anyhow::Error::new)
+            }),
+        )
+        .await?
+        .is_some_and(|state| state.is_stopped());
     let mut terms = if selected_retired || selected_stopped {
         Ok(None)
     } else {
-        chain.sell_offer_terms(&token_contract).await
+        seller_startup_read(
+            shutdown.as_mut(),
+            dexdo::seller::retry_seller_read(&token_contract, || async {
+                chain
+                    .sell_offer_terms(&token_contract)
+                    .await
+                    .map_err(anyhow::Error::new)
+            }),
+        )
+        .await
     };
     let mut unavailable_consumed = false;
     if !hold_initial_market
@@ -5667,7 +6186,16 @@ async fn run_seller_from_pool(
                     } else {
                         real_backend_for_market(&market)?
                     };
-                let descendant_terms = descendant_chain.sell_offer_terms(&linked).await;
+                let descendant_terms = seller_startup_read(
+                    shutdown.as_mut(),
+                    dexdo::seller::retry_seller_read(&linked, || async {
+                        descendant_chain
+                            .sell_offer_terms(&linked)
+                            .await
+                            .map_err(anyhow::Error::new)
+                    }),
+                )
+                .await;
                 if matches!(&descendant_terms, Ok(Some(_))) {
                     super::support::clear_provision_pending_if_present(
                         args.deals_dir.as_deref(),
@@ -5740,7 +6268,11 @@ async fn run_seller_from_pool(
         }
     }
     if hold_initial_market
-        && !seller_has_startup_obligation(chain.as_ref(), &token_contract).await?
+        && !seller_startup_read(
+            shutdown.as_mut(),
+            seller_has_startup_obligation(chain.as_ref(), &token_contract),
+        )
+        .await?
     {
         terms = Ok(None);
     }
@@ -5749,20 +6281,41 @@ async fn run_seller_from_pool(
         let records = locked_records
             .as_ref()
             .expect("replenishment or a recorded anchor has locked records");
-        if let Some(market) =
-            working_seller_startup_market(records, &token_contract, real_backend_for_market).await?
+        if let Some(market) = seller_startup_read(
+            shutdown.as_mut(),
+            dexdo::seller::retry_seller_read(&token_contract, || async {
+                working_seller_startup_market(records, &token_contract, real_backend_for_market)
+                    .await
+            }),
+        )
+        .await?
         {
             let (next_chain, next_note) = real_backend_for_market(&market)?;
-            terms = if next_chain
-                .has_pending_sell_offer(&market.token_contract)
-                .await?
+            terms = if seller_startup_read(
+                shutdown.as_mut(),
+                dexdo::seller::retry_seller_read(&market.token_contract, || async {
+                    Ok(next_chain
+                        .has_pending_sell_offer(&market.token_contract)
+                        .await?)
+                }),
+            )
+            .await?
             {
                 Ok(Some((
                     market.price_per_tick.try_into()?,
                     market.max_ticks.try_into()?,
                 )))
             } else {
-                next_chain.sell_offer_terms(&market.token_contract).await
+                seller_startup_read(
+                    shutdown.as_mut(),
+                    dexdo::seller::retry_seller_read(&market.token_contract, || async {
+                        next_chain
+                            .sell_offer_terms(&market.token_contract)
+                            .await
+                            .map_err(anyhow::Error::new)
+                    }),
+                )
+                .await
             };
             tracing::info!(
                 selected = %display_token_contract(&token_contract),
@@ -5808,10 +6361,13 @@ async fn run_seller_from_pool(
         }
     };
     let (offer_ticks, offer_price) = (ticks, price);
-    if seller_unsold_is_retired_and_unfunded(
-        args.deals_dir.as_deref(),
-        &token_contract,
-        chain.as_ref(),
+    if seller_startup_read(
+        shutdown.as_mut(),
+        seller_unsold_is_retired_and_unfunded(
+            args.deals_dir.as_deref(),
+            &token_contract,
+            chain.as_ref(),
+        ),
     )
     .await?
     {
@@ -5843,11 +6399,14 @@ async fn run_seller_from_pool(
     };
     if recorded_anchor || resumed_other_deal {
         let cursor = seller_watch_cursor_path(args.deals_dir.as_deref(), &token_contract)?;
-        cfg.subscription = recorded_seller_offer_mode(
-            chain.as_ref(),
-            &token_contract,
-            &cursor,
-            (!resumed_other_deal).then_some(args.subscription),
+        cfg.subscription = seller_startup_read(
+            shutdown.as_mut(),
+            recorded_seller_offer_mode(
+                chain.as_ref(),
+                &token_contract,
+                &cursor,
+                (!resumed_other_deal).then_some(args.subscription),
+            ),
         )
         .await?
         .with_context(|| {
@@ -5857,8 +6416,13 @@ async fn run_seller_from_pool(
             )
         })?;
     }
-    let inspection =
-        dexdo::seller::inspect_seller_offer(chain.as_ref(), &cfg, Some(&seller_owner)).await?;
+    let inspection = seller_startup_read(
+        shutdown.as_mut(),
+        dexdo::seller::retry_seller_read(&token_contract, || async {
+            dexdo::seller::inspect_seller_offer(chain.as_ref(), &cfg, Some(&seller_owner)).await
+        }),
+    )
+    .await?;
     let mut inspected_identity = match inspection {
         dexdo::seller::SellerOfferInspection::Resting { order_id } => {
             Some(dexdo::seller::liveness::RestingOfferIdentity {
@@ -5874,7 +6438,7 @@ async fn run_seller_from_pool(
     let preflight_result = if shutdown_requested {
         None
     } else {
-        let preflight = async {
+        let mut preflight_attempt = async || {
             #[cfg(test)]
             if std::env::var_os("DEXDO_TEST_668_PENDING_SELLER_PREFLIGHT").is_some() {
                 println!("seller-restart-preflight-pending");
@@ -5883,7 +6447,7 @@ async fn run_seller_from_pool(
             }
             let mut registry_frame_model = None;
             if !args.mock.mock_chain {
-                chain_doctor_preflight(
+                seller_chain_doctor_preflight(
                     &crate::cli::commands::manifest_path()?,
                     (!resumed_descendant && !resumed_other_deal)
                         .then_some(args.market.as_deref())
@@ -6042,7 +6606,27 @@ async fn run_seller_from_pool(
                 }
             }
 
-            Ok(registry_frame_model)
+            Ok::<_, anyhow::Error>(registry_frame_model)
+        };
+        let preflight = async {
+            loop {
+                match preflight_attempt().await {
+                    Err(error) if dexdo::seller::recoverable_seller_read(&error) => {
+                        dexdo::telemetry::seller_external_call_failed(
+                            &token_contract,
+                            "preflight",
+                            &error,
+                        );
+                        tracing::warn!(token_contract = %display_token_contract(&token_contract), %error,
+                            "seller retained read-only restart preflight");
+                        tokio::time::sleep(
+                            dexdo_core::params::ClaimConfirmationParams::canonical().poll_interval,
+                        )
+                        .await;
+                    }
+                    result => break result,
+                }
+            }
         };
         tokio::pin!(preflight);
         tokio::select! {
@@ -6087,8 +6671,14 @@ async fn run_seller_from_pool(
             // these fallible note readiness reads are protected by the exact
             // restart identity above, before any new seller-chain write is possible.
             if !recorded_anchor {
-                chain.assert_note_current().await?;
-                chain.assert_note_can_post_sell_offer().await?;
+                dexdo::seller::retry_seller_note_check(&token_contract, || {
+                    chain.assert_note_current()
+                })
+                .await?;
+                dexdo::seller::retry_seller_note_check(&token_contract, || {
+                    chain.assert_note_can_post_sell_offer()
+                })
+                .await?;
             }
             match persistent_gateway_tls.take() {
                 Some(SellerGatewayTls {
@@ -6237,14 +6827,23 @@ async fn run_seller_from_pool(
         advertise_probe: args.advertise_probe_policy(),
     };
     if !args.mock.mock_chain {
-        sweep_configured_seller_model_books(&args, note_addr, context.frame_model, &token_contract)
-            .await?;
+        seller_startup_read(
+            shutdown.as_mut(),
+            sweep_configured_seller_model_books(
+                &args,
+                note_addr,
+                context.frame_model,
+                &token_contract,
+            ),
+        )
+        .await?;
     }
     let records = match locked_records {
         Some(records) => records,
         None => seller_market_handle_records(args.deals_dir.as_deref(), &seller_owner)?,
     };
-    let retained_deals =
+    let retained_deals = seller_startup_read(
+        shutdown.as_mut(),
         sweep_seller_startup_offers(&context, &chain, &token_contract, &records, |market| {
             if let Some(endpoints_file) = mock_endpoints_file.as_ref() {
                 Ok(Arc::new(dexdo_core::MockChainBackend::new(
@@ -6256,8 +6855,9 @@ async fn run_seller_from_pool(
                 let (chain, _) = real_backend_for_market(market)?;
                 Ok(chain)
             }
-        })
-        .await?;
+        }),
+    )
+    .await?;
     let initial = SellerPoolDeal {
         chain,
         cfg,
@@ -6266,36 +6866,47 @@ async fn run_seller_from_pool(
         nonce: deal_nonce.unwrap_or(0),
         market: startup_market,
     };
-    let pool = load_seller_pool_deals_with_scope(
-        &context,
-        initial,
-        args.mock_token_count,
-        Some(&retained_deals),
-        records,
-        (&configured_owner, args.subscription),
-        |market| {
-            if let Some(endpoints_file) = mock_endpoints_file.as_ref() {
-                let chain: Arc<dyn dexdo_core::ChainBackend> =
-                    Arc::new(dexdo_core::MockChainBackend::new(
-                        endpoints_file.clone(),
-                        dexdo_core::ProtocolConsts::canonical(),
-                        DobParams::canonical(),
-                    ));
-                Ok((
-                    chain,
-                    seller_upstream(&args, args.model.as_deref(), Some(&market.frame_model))?,
-                ))
-            } else {
-                let (chain, _) = real_backend_for_market(market)?;
-                Ok((
-                    chain,
-                    seller_upstream(&args, Some(&market.frame_model), Some(&market.frame_model))?,
-                ))
-            }
-        },
+    let pool = seller_startup_read(
+        shutdown.as_mut(),
+        load_seller_pool_deals_with_scope(
+            &context,
+            initial,
+            args.mock_token_count,
+            Some(&retained_deals),
+            records,
+            (&configured_owner, args.subscription),
+            |market| {
+                if let Some(endpoints_file) = mock_endpoints_file.as_ref() {
+                    let chain: Arc<dyn dexdo_core::ChainBackend> =
+                        Arc::new(dexdo_core::MockChainBackend::new(
+                            endpoints_file.clone(),
+                            dexdo_core::ProtocolConsts::canonical(),
+                            DobParams::canonical(),
+                        ));
+                    Ok((
+                        chain,
+                        seller_upstream(&args, args.model.as_deref(), Some(&market.frame_model))?,
+                    ))
+                } else {
+                    let (chain, _) = real_backend_for_market(market)?;
+                    Ok((
+                        chain,
+                        seller_upstream(
+                            &args,
+                            Some(&market.frame_model),
+                            Some(&market.frame_model),
+                        )?,
+                    ))
+                }
+            },
+        ),
     )
     .await?;
-    let pool = admit_seller_startup_deals(pool, &context, &seller_policy).await?;
+    let pool = seller_startup_read(
+        shutdown.as_mut(),
+        admit_seller_startup_deals(pool, &context, &seller_policy),
+    )
+    .await?;
     let args_ref = &args;
     let provision_endpoints = mock_endpoints_file.clone();
     let mut provisioner =
@@ -6364,9 +6975,12 @@ async fn run_seller_from_pool(
                     // terminal anchor. The launcher must reconcile its journal before it goes live.
                     let mut obligations = Vec::new();
                     for deal in primary {
-                        if seller_has_startup_obligation(
-                            deal.chain.as_ref(),
-                            &deal.cfg.token_contract,
+                        if seller_startup_read(
+                            shutdown.as_mut(),
+                            seller_has_startup_obligation(
+                                deal.chain.as_ref(),
+                                &deal.cfg.token_contract,
+                            ),
                         )
                         .await?
                         {
@@ -6439,7 +7053,28 @@ async fn run_seller_from_pool(
 }
 
 #[cfg(test)]
+pub(crate) async fn exercise_2299_read_retry_metrics() {
+    tests::exercise_2299_read_retry_metrics().await;
+}
+
+#[cfg(test)]
 mod tests {
+    async fn record_advance_result_for_test(
+        seller: &dexdo::seller::RunningSeller,
+        joined: std::result::Result<SellerAdvanceResult, tokio::task::JoinError>,
+        receipts: &mut JoinSet<SellerTerminalReceiptResult>,
+        policy: &policy::SellerRuntimePolicy,
+        first_error: &mut Option<anyhow::Error>,
+    ) -> Option<SellerAdvanceResult> {
+        match super::record_advance_result(seller, joined, receipts, policy, first_error).await {
+            Ok(pending) => pending,
+            Err(error) => {
+                first_error.get_or_insert(error);
+                None
+            }
+        }
+    }
+
     use super::*;
     use dexdo::seller::{
         liveness::RestingOfferIdentity, prepare_seller_offer, SellerConfig, SellerOfferStartup,
@@ -6458,6 +7093,9 @@ mod tests {
     include!("seller_1402_refusal_tests.rs");
     include!("seller_2147_gateway_tests.rs");
     include!("seller_2162_pending_tests.rs");
+    include!("seller_2294_recovery_tests.rs");
+    include!("seller_2299_review_tests.rs");
+    include!("seller_2299_initial_audit_tests.rs");
 
     #[tokio::test]
     async fn persisted_gateway_tls_survives_restart_and_pinned_reconnects() {
@@ -6553,6 +7191,12 @@ mod tests {
         let error = super::run_seller(crate::cli::args::SellerArgs {
             max_concurrent_requests_per_deal:
                 dexdo_core::params::SELLER_MAX_CONCURRENT_REQUESTS_PER_DEAL,
+            provider_stream_first_output_timeout:
+                dexdo_core::params::SELLER_PROVIDER_FIRST_OUTPUT_TIMEOUT_SECS,
+            provider_non_stream_response_timeout: std::num::NonZeroU64::new(
+                dexdo_core::params::UPSTREAM_UNSTREAMED_RESPONSE_TIMEOUT.as_secs(),
+            )
+            .unwrap(),
             mock: crate::cli::args::MockFlags {
                 mock_model: true,
                 mock_chain: false,
@@ -7602,10 +8246,10 @@ mod tests {
             .expect("run_seller end marker present");
         let body = &source[start..end];
         let withdrawn_guard = body
-            .find("chain.assert_note_can_post_sell_offer().await")
+            .find("chain.assert_note_can_post_sell_offer()")
             .expect("withdrawn-note guard present");
         let first_terms_read = body
-            .find("chain.sell_offer_terms(&token_contract).await")
+            .find(".sell_offer_terms(&token_contract)")
             .expect("initial per-deal TC terms read present");
 
         assert!(
@@ -7678,6 +8322,12 @@ mod tests {
         let result = super::run_seller(crate::cli::args::SellerArgs {
             max_concurrent_requests_per_deal:
                 dexdo_core::params::SELLER_MAX_CONCURRENT_REQUESTS_PER_DEAL,
+            provider_stream_first_output_timeout:
+                dexdo_core::params::SELLER_PROVIDER_FIRST_OUTPUT_TIMEOUT_SECS,
+            provider_non_stream_response_timeout: std::num::NonZeroU64::new(
+                dexdo_core::params::UPSTREAM_UNSTREAMED_RESPONSE_TIMEOUT.as_secs(),
+            )
+            .unwrap(),
             mock: crate::cli::args::MockFlags {
                 mock_model: false,
                 mock_chain: true,
@@ -7852,6 +8502,7 @@ mod tests {
         signing_note: Option<Arc<dyn Note>>,
         claimed: AtomicU64,
         owner_fill_delay: std::time::Duration,
+        owner_fill_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
         shared_read_turn: Option<Arc<tokio::sync::Mutex<()>>>,
         queued_read: Option<(QueuedPoolRead, Arc<tokio::sync::Notify>)>,
         terms_after_open: AtomicU64,
@@ -7878,6 +8529,16 @@ mod tests {
         /// The immutable terminal receipt the destroyed contract left behind. It outlives
         /// `exists`, exactly as the on-chain event outlives the account.
         terminal_settlement: Mutex<Option<dexdo_core::DealTerminalSettlement>>,
+        terminal_read_failure: AtomicBool,
+        state_read_failure: AtomicBool,
+        unknown_fill_outage: AtomicBool,
+        unknown_fill_survives_parent: AtomicBool,
+        disputed: AtomicBool,
+        release_calls: AtomicU64,
+        reject_cancel: AtomicBool,
+        retire_row_on_read: AtomicBool,
+        posted_latch: AtomicBool,
+        unknown_fill_reads: AtomicU64,
         /// (load-bearing): report one resting SELL row for this TokenContract.
 
         /// Default `false` keeps the inherited `ChainBackend::raw_resting_sell_orders_for_tc`
@@ -7920,6 +8581,14 @@ mod tests {
         retired_nonces: Mutex<std::collections::HashSet<u64>>,
         nonce_read_failure: AtomicBool,
         nonce_read_calls: AtomicU64,
+        probe_confirmation_delay: bool,
+        probe_submits: AtomicU64,
+        probe_timeout_returned: AtomicBool,
+        probe_false_reads: AtomicU64,
+        clock_started: Option<tokio::time::Instant>,
+        clock_failures: AtomicU64,
+        fill_failures: AtomicU64,
+        last_claim_at: AtomicU64,
     }
 
     impl PoolTestBackend {
@@ -7961,6 +8630,7 @@ mod tests {
                 signing_note: None,
                 claimed: AtomicU64::new(0),
                 owner_fill_delay: std::time::Duration::ZERO,
+                owner_fill_gate: Mutex::new(None),
                 shared_read_turn: None,
                 queued_read: None,
                 terms_after_open: AtomicU64::new(0),
@@ -7992,12 +8662,30 @@ mod tests {
                 match_during_cancel: AtomicBool::new(false),
                 created_at,
                 terminal_settlement: Mutex::new(None),
+                terminal_read_failure: AtomicBool::new(false),
+                state_read_failure: AtomicBool::new(false),
+                unknown_fill_outage: AtomicBool::new(false),
+                unknown_fill_survives_parent: AtomicBool::new(false),
+                disputed: AtomicBool::new(false),
+                release_calls: AtomicU64::new(0),
+                reject_cancel: AtomicBool::new(false),
+                retire_row_on_read: AtomicBool::new(false),
+                posted_latch: AtomicBool::new(false),
+                unknown_fill_reads: AtomicU64::new(0),
                 getdeal_gone: AtomicBool::new(false),
                 terms_override: Mutex::new(None),
                 terminal_owner_fills: Mutex::new(std::collections::HashSet::new()),
                 retired_nonces: Mutex::new(std::collections::HashSet::new()),
                 nonce_read_failure: AtomicBool::new(false),
                 nonce_read_calls: AtomicU64::new(0),
+                probe_confirmation_delay: false,
+                probe_submits: AtomicU64::new(0),
+                probe_timeout_returned: AtomicBool::new(false),
+                probe_false_reads: AtomicU64::new(0),
+                clock_started: None,
+                clock_failures: AtomicU64::new(0),
+                fill_failures: AtomicU64::new(0),
+                last_claim_at: AtomicU64::new(1),
             }
         }
 
@@ -8117,7 +8805,9 @@ mod tests {
             token_contract: &dexdo_core::TokenContract,
             order_id: u128,
         ) -> Result<(), ChainError> {
-            if !self.cancel_confirms.load(Ordering::Relaxed) {
+            if !self.cancel_confirms.load(Ordering::Relaxed)
+                && !self.reject_cancel.load(Ordering::Relaxed)
+            {
                 return Err(ChainError::Chain(format!(
                     "exact resting SELL cancellation is not supported for TokenContract {}, order {order_id}",
                     dexdo_core::address::display_self_dapp(token_contract)
@@ -8137,6 +8827,9 @@ mod tests {
         ) -> Result<Vec<dexdo_core::OrderBookOrder>, ChainError> {
             if !self.rests.load(Ordering::Relaxed) {
                 return Ok(Vec::new());
+            }
+            if self.retire_row_on_read.swap(false, Ordering::Relaxed) {
+                self.rests.store(false, Ordering::Relaxed);
             }
             // Speed only (see the field's doc): once the supervisor has SUBMITTED its cancel, the
             // row is gone, which is what a confirmed cancellation looks like from its side. It
@@ -8167,6 +8860,35 @@ mod tests {
                 },
                 timestamp: 0,
             }])
+        }
+
+        async fn token_contract_offer_latch(
+            &self,
+            _: &TokenContract,
+        ) -> Result<Option<dexdo_core::DealOfferLatch>, ChainError> {
+            Ok(self
+                .posted_latch
+                .load(Ordering::Relaxed)
+                .then_some(dexdo_core::DealOfferLatch { offer_posted: true }))
+        }
+
+        async fn resting_sell_cancel_rejection_after(
+            &self,
+            _: &TokenContract,
+            _: u128,
+            _: &str,
+            _: &dexdo_core::market::RestingSellCancelWatch,
+        ) -> Result<Option<u8>, ChainError> {
+            Ok((self.reject_cancel.load(Ordering::Relaxed)
+                && self.cancel_submitted.load(Ordering::Relaxed))
+            .then_some(1))
+        }
+
+        async fn release_dispute(&self, _: &TokenContract) -> Result<Settlement, ChainError> {
+            self.release_calls.fetch_add(1, Ordering::Relaxed);
+            Err(ChainError::Contract(
+                "unexpected scripted dispute release".into(),
+            ))
         }
 
         async fn discover_offers(&self) -> Result<Vec<OfferListing>, ChainError> {
@@ -8265,7 +8987,24 @@ mod tests {
             if let Some(expected) = &self.signing_note {
                 assert_eq!(note.pubkey(), expected.pubkey());
             }
-            self.owner_fill_polls.fetch_add(1, Ordering::Relaxed);
+            let gate = self.owner_fill_gate.lock().unwrap().clone();
+            // With a scripted gate, delay only fresh audit history, not a restored match cursor.
+            if gate.is_none() || cursor.since_unix == 0 {
+                self.owner_fill_polls.fetch_add(1, Ordering::Relaxed);
+                if let Some(gate) = gate {
+                    gate.acquire().await.unwrap().forget();
+                }
+                if self
+                    .fill_failures
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    return Err(ChainError::Transport(format!(
+                        "{}5 attempt(s): HTTP 503 Service Unavailable",
+                        dexdo_core::CHAIN_READ_EXHAUSTED_MESSAGE_PREFIX
+                    )));
+                }
+            }
             if !self.owner_fill_delay.is_zero() {
                 tokio::time::sleep(self.owner_fill_delay).await;
             }
@@ -8321,12 +9060,35 @@ mod tests {
             Ok(self.opened.load(Ordering::Relaxed).then_some(vec![1]))
         }
 
+        async fn observed_chain_timestamp(&self) -> Result<Option<u64>, ChainError> {
+            if self
+                .clock_failures
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(ChainError::Transport(format!("{}5 attempt(s): GraphQL chain-time errors: attempted to acquire a connection on a closed pool", dexdo_core::CHAIN_READ_EXHAUSTED_MESSAGE_PREFIX)));
+            }
+            Ok(self
+                .clock_started
+                .map(|start| 1 + start.elapsed().as_secs()))
+        }
+
         async fn claim_tokens(
             &self,
             _: &TokenContract,
             note: &dyn Note,
             cumulative: u128,
         ) -> Result<(), ChainError> {
+            if let Some(started) = self.clock_started {
+                let now = 1 + started.elapsed().as_secs();
+                assert!(
+                    now >= self.last_claim_at.load(Ordering::Relaxed)
+                        + dexdo_core::ClaimBounds::canonical()
+                            .min_claim_interval
+                            .as_secs()
+                );
+                self.last_claim_at.store(now, Ordering::Relaxed);
+            }
             if let Some(expected) = &self.signing_note {
                 assert_eq!(note.pubkey(), expected.pubkey());
                 self.claimed
@@ -8336,6 +9098,24 @@ mod tests {
         }
 
         async fn accept_probe(&self, _: &TokenContract) -> Result<(), ChainError> {
+            let attempt = self.probe_submits.fetch_add(1, Ordering::Relaxed) + 1;
+            if self.probe_confirmation_delay {
+                assert_eq!(
+                    attempt, 1,
+                    "an accepted probe must be reconciled before any new POST"
+                );
+                tokio::time::sleep(
+                    dexdo_core::params::TC_BOOL_CONFIRM_POLL_INTERVAL
+                        * dexdo_core::params::TC_BOOL_CONFIRM_MAX_READS as u32,
+                )
+                .await;
+                self.probe_false_reads.store(1, Ordering::Relaxed);
+                self.probe_timeout_returned.store(true, Ordering::Relaxed);
+                return Err(ChainError::AmbiguousSubmit(format!(
+                    "TC {}: field probeAccepted != true within the allotted time",
+                    self.token_contract
+                )));
+            }
             Ok(())
         }
 
@@ -8361,7 +9141,16 @@ mod tests {
             &self,
             token_contract: &TokenContract,
         ) -> Result<Option<DealChainState>, ChainError> {
+            if self.state_read_failure.load(Ordering::Relaxed) {
+                return Err(ChainError::Transport(
+                    dexdo_core::CHAIN_READ_EXHAUSTED_MESSAGE_PREFIX.into(),
+                ));
+            }
             if token_contract != &self.token_contract {
+                self.unknown_fill_reads.fetch_add(1, Ordering::Relaxed);
+                if self.unknown_fill_outage.load(Ordering::Relaxed) {
+                    return Err(ChainError::Contract("BAD_TOKEN".into()));
+                }
                 self.wait_for_queued_pool_read(QueuedPoolRead::Discovery)
                     .await;
             }
@@ -8373,16 +9162,35 @@ mod tests {
             {
                 return Ok(None);
             }
+            if self.probe_confirmation_delay
+                && self.probe_timeout_returned.load(Ordering::Relaxed)
+                && self
+                    .probe_false_reads
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+                        remaining.checked_sub(1)
+                    })
+                    .is_err()
+            {
+                self.probe_accepted.store(true, Ordering::Relaxed);
+            }
             let claimed = if self.signing_note.is_some() {
-                u128::from(self.claimed.load(Ordering::Relaxed)).max(dexdo_core::TICK_SIZE)
+                let claimed = u128::from(self.claimed.load(Ordering::Relaxed));
+                if self.probe_accepted.load(Ordering::Relaxed) {
+                    claimed.max(dexdo_core::TICK_SIZE)
+                } else {
+                    claimed
+                }
             } else {
                 0
             };
-            Ok(self.exists.load(Ordering::Relaxed).then(|| DealChainState {
+            Ok((self.exists.load(Ordering::Relaxed)
+                || (token_contract != &self.token_contract
+                    && self.unknown_fill_survives_parent.load(Ordering::Relaxed)))
+            .then(|| DealChainState {
                 funded: self.matched.load(Ordering::Relaxed),
                 opened: self.opened.load(Ordering::Relaxed),
                 probe_accepted: self.probe_accepted.load(Ordering::Relaxed),
-                disputed: false,
+                disputed: self.disputed.load(Ordering::Relaxed),
                 deposit: if self.matched.load(Ordering::Relaxed) {
                     u128::from(self.price_per_tick) * u128::from(self.matched_ticks)
                 } else {
@@ -8394,7 +9202,11 @@ mod tests {
                 probe_tick: 0,
                 funded_time: self.matched.load(Ordering::Relaxed).then_some(1),
                 probe_time: 0,
-                last_claim_time: 0,
+                last_claim_time: if self.clock_started.is_some() {
+                    self.last_claim_at.load(Ordering::Relaxed)
+                } else {
+                    0
+                },
                 dispute_time: 0,
             }))
         }
@@ -8466,6 +9278,11 @@ mod tests {
             &self,
             _: &TokenContract,
         ) -> Result<Option<dexdo_core::DealTerminalSettlement>, ChainError> {
+            if self.terminal_read_failure.load(Ordering::Relaxed) {
+                return Err(ChainError::Transport(
+                    "injected terminal history failure".into(),
+                ));
+            }
             Ok(self.terminal_settlement.lock().unwrap().clone())
         }
     }
@@ -8575,7 +9392,7 @@ mod tests {
         };
         let mut terminal_receipts = JoinSet::new();
         let mut first_error = None;
-        record_advance_result(
+        let pending = record_advance_result_for_test(
             &seller,
             Ok((
                 tc.clone(),
@@ -8589,7 +9406,13 @@ mod tests {
             &mut first_error,
         )
         .await;
-        let shown = first_error.unwrap().to_string();
+        assert!(
+            pending.is_none(),
+            "a completed driver cannot recover by replaying its Err"
+        );
+        let shown = first_error
+            .expect("an unhandled driver error must fail explicitly")
+            .to_string();
         assert!(
             shown.contains("tx2199") && shown.contains("unconfirmed"),
             "{shown}"
@@ -8618,7 +9441,7 @@ mod tests {
                 refund_to_buyer: 2,
             });
         let mut first_error = None;
-        record_advance_result(
+        record_advance_result_for_test(
             &seller,
             Ok((
                 tc.clone(),
@@ -8716,7 +9539,7 @@ mod tests {
                 "the terminal settlement destroyed the account this test is about"
             );
             let mut first_error = None;
-            record_advance_result(
+            record_advance_result_for_test(
                 &seller,
                 Ok((
                     token_contract.clone(),
@@ -8740,7 +9563,7 @@ mod tests {
             );
         }
 
-        // The same unreadable deal without that proof stays exactly as fatal as it was.
+        // Without terminal proof, keep the same deal under supervision.
         let unexplained = PoolTestBackend::new(
             Arc::new(Mutex::new(Vec::new())),
             "0:unexplained".to_string(),
@@ -8754,7 +9577,7 @@ mod tests {
         let token_contract = unexplained.token_contract.clone();
         let chain: Arc<dyn ChainBackend> = Arc::new(unexplained);
         let mut first_error = None;
-        record_advance_result(
+        let pending = record_advance_result_for_test(
             &seller,
             Ok((
                 token_contract.clone(),
@@ -8768,10 +9591,13 @@ mod tests {
             &mut first_error,
         )
         .await;
-        let error = first_error.expect("an unreadable deal with no terminal receipt stays a fault");
         assert!(
-            error.to_string().contains("by-fact advance failed"),
-            "{error:#}"
+            first_error.is_some(),
+            "a missing receipt cannot prove a benign terminal"
+        );
+        assert!(
+            pending.is_none(),
+            "a completed driver must not become an Err replay loop"
         );
 
         terminal_receipts.abort_all();
@@ -9104,7 +9930,13 @@ mod tests {
         // and checked the pending residual. A POST and a preloaded parent link can both be visible
         // before that check; stopping there races the changed-note identity refusal.
         // A full fill has no successor, so it spends the whole window inside the pool loop.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_secs(2)
+            + if successor_startup_failure {
+                dexdo_core::params::ClaimConfirmationParams::canonical().poll_interval
+            } else {
+                std::time::Duration::ZERO
+            };
         let shutdown = {
             let successor = successor.clone();
             let parent_cursor_path = parent_watch.cursor_path.clone();
@@ -9511,14 +10343,13 @@ mod tests {
             let error = refused
                 .outcome
                 .expect_err("changed residual identity must fail closed");
-            if matches!(identity, PreloadedSuccessorIdentity::ChangedModel) {
-                assert!(
-                    error.chain().any(|cause| cause
-                        .downcast_ref::<dexdo_core::MarketIdentityMismatch>()
-                        .is_some()),
-                    "{error:#}"
-                );
-            } else {
+            assert!(
+                error.chain().any(|cause| cause
+                    .downcast_ref::<dexdo_core::MarketIdentityMismatch>()
+                    .is_some()),
+                "{error:#}"
+            );
+            if matches!(identity, PreloadedSuccessorIdentity::ChangedNote) {
                 assert!(error.to_string().contains("seller_note"), "{error:#}");
             }
             assert!(refused.provisions.is_empty());
@@ -9848,7 +10679,11 @@ mod tests {
     /// which this run has no handle. `terminal_unknown` controls only the authoritative getState
     /// fact for the unknown TokenContract; every other pool input is identical between the two
     /// regressions.
-    async fn run_pool_with_unknown_owner_fill(terminal_unknown: bool) -> UnknownOwnerFillPoolRun {
+    async fn run_pool_with_unknown_owner_fill(
+        terminal_unknown: bool,
+        outage: bool,
+        restore: bool,
+    ) -> UnknownOwnerFillPoolRun {
         let root = tempfile::tempdir().expect(" pool test directory");
         let note = Arc::new(LocalNote::generate());
         let note_addr = format!("0:{}", "a".repeat(64));
@@ -9861,6 +10696,7 @@ mod tests {
             true,
             2,
         ));
+        live.unknown_fill_outage.store(outage, Ordering::Relaxed);
         let unknown_token_contract = format!("0:{}", "9".repeat(64));
         owner_fills.lock().unwrap().push((
             1,
@@ -9904,8 +10740,19 @@ mod tests {
         };
         let live_for_shutdown = live.clone();
         let shutdown = async move {
-            while live_for_shutdown.open_calls.load(Ordering::Relaxed) == 0 {
+            while live_for_shutdown.open_calls.load(Ordering::Relaxed) == 0
+                || live_for_shutdown.unknown_fill_reads.load(Ordering::Relaxed) == 0
+            {
                 tokio::task::yield_now().await;
+            }
+            if restore {
+                live_for_shutdown
+                    .unknown_fill_outage
+                    .store(false, Ordering::Relaxed);
+                tokio::time::sleep(
+                    dexdo_core::params::ClaimConfirmationParams::canonical().poll_interval * 2,
+                )
+                .await;
             }
         }
         .fuse();
@@ -9946,12 +10793,43 @@ mod tests {
         run
     }
 
+    #[tokio::test]
+    async fn issue_2299_owner_fill_outage_does_not_block_known_paid_deal_or_shutdown() {
+        let run = run_pool_with_unknown_owner_fill(false, true, false).await;
+        run.outcome
+            .expect("unknown state remains pending, shutdown stays observable");
+        assert_eq!(run.open_calls, 1);
+        assert!(run.opened);
+    }
+
+    #[tokio::test]
+    async fn issue_2299_owner_fill_recovers_in_the_same_pool_run() {
+        for terminal in [false, true] {
+            let run = run_pool_with_unknown_owner_fill(terminal, true, true).await;
+            assert_eq!(run.open_calls, 1);
+            assert_eq!(
+                run.outcome.is_ok(),
+                terminal,
+                "only proven terminal fills may be skipped"
+            );
+            if let Err(error) = run.outcome {
+                assert_eq!(
+                    error
+                        .downcast_ref::<dexdo_core::DexdoError>()
+                        .unwrap()
+                        .code(),
+                    dexdo_core::error_codes::E_POOL_UNKNOWN_OWNER_FILL.code()
+                );
+            }
+        }
+    }
+
     /// money-liveness half: the owner-wide audit may encounter a fill left by an already
     /// settled deal before the live deal this run is serving. The residue must not turn a clean
     /// pool stop into an error, and the assertion is the real `open_stream` call for the live match.
     #[tokio::test]
     async fn settled_unknown_owner_fill_does_not_stop_a_live_matched_deal() {
-        let run = run_pool_with_unknown_owner_fill(true).await;
+        let run = run_pool_with_unknown_owner_fill(true, false, false).await;
         if let Err(error) = run.outcome {
             panic!(
                 "settled owner fill {} stopped the pool after the live match was served: {error:#}",
@@ -9968,12 +10846,42 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn issue_2299_owner_fill_read_error_waits_before_classifying_identity() {
+        for terminal in [false, true] {
+            let backend = PoolTestBackend::new(
+                Arc::new(Mutex::new(Vec::new())),
+                "0:owner-fill-2299".into(),
+                8,
+                3,
+                true,
+                1,
+            );
+            backend.state_read_failure.store(true, Ordering::Relaxed);
+            let check = unaccounted_owner_fill_note(&backend, &backend.token_contract);
+            tokio::pin!(check);
+            tokio::select! {
+                result = &mut check => panic!("a failed read cannot classify an owner fill: {result:?}"),
+                () = tokio::time::sleep(dexdo_core::params::ClaimConfirmationParams::canonical().poll_interval / 2) => {},
+            }
+            backend.exists.store(!terminal, Ordering::Relaxed);
+            backend.state_read_failure.store(false, Ordering::Relaxed);
+            assert_eq!(
+                check.await.is_none(),
+                terminal,
+                "only authoritative terminal facts can dismiss an unaccounted owner fill"
+            );
+            assert_eq!(backend.post_calls.load(Ordering::Relaxed), 0);
+            assert_eq!(backend.open_calls.load(Ordering::Relaxed), 0);
+        }
+    }
+
     /// money-safety half: an owner fill whose TokenContract still reports a non-terminal
     /// state remains unaccounted capacity. Its stable code, headline and hint stay byte-for-byte the
     /// same as before the terminal-residue discrimination.
     #[tokio::test]
     async fn non_terminal_unknown_owner_fill_still_fails_with_exact_pool_error() {
-        let run = run_pool_with_unknown_owner_fill(false).await;
+        let run = run_pool_with_unknown_owner_fill(false, false, false).await;
         assert_eq!(
             run.open_calls, 1,
             "the matched deal must reach the real pool entry"
@@ -10037,7 +10945,7 @@ mod tests {
         first_error: &mut Option<anyhow::Error>,
     ) {
         let token_contract = token_contract.to_string();
-        record_advance_result(
+        record_advance_result_for_test(
             seller,
             Ok((token_contract, chain, delivery, false, Ok(2))),
             terminal_receipts,
@@ -10078,7 +10986,7 @@ mod tests {
             let mut first_error = None;
             let chain: Arc<dyn ChainBackend> = backend.clone();
 
-            record_advance_result(
+            record_advance_result_for_test(
                 &seller,
                 Ok((token_contract, chain, delivery, false, Ok(2))),
                 &mut terminal_receipts,
@@ -10111,7 +11019,7 @@ mod tests {
         delivery.done.store(true, Ordering::Release);
         let chain: Arc<dyn ChainBackend> = ordinary_done.clone();
         let mut first_error = None;
-        record_advance_result(
+        record_advance_result_for_test(
             &seller,
             Ok((token_contract, chain, delivery, false, Ok(2))),
             &mut terminal_receipts,
@@ -10147,7 +11055,7 @@ mod tests {
         let mut terminal_receipts = tokio::task::JoinSet::new();
         let mut first_error = None;
 
-        record_advance_result(
+        record_advance_result_for_test(
             &seller,
             Ok((
                 token_contract.to_string(),
@@ -10230,7 +11138,7 @@ mod tests {
             assert_eq!(delivery.count.load(Ordering::Acquire), 0);
             let backend: Arc<dyn ChainBackend> = chain.clone();
             let mut first_error = None;
-            record_advance_result(
+            record_advance_result_for_test(
                 &seller,
                 Ok((token_contract, backend, delivery, false, Ok(0))),
                 &mut terminal_receipts,
@@ -10985,9 +11893,12 @@ mod tests {
             .await
             .expect_err("restart window is injected after fill persistence and before POST")
         };
-        assert!(error
-            .to_string()
-            .contains("after provision and before POST"));
+        assert!(
+            error
+                .to_string()
+                .contains("startup interrupted by shutdown"),
+            "{error:#}"
+        );
         let _ = (&mut seller.server_task).await;
         let mut seller = dexdo::seller::start_gateway_with_note(
             bind_addr,
@@ -11340,6 +12251,12 @@ mod tests {
         let args = crate::cli::args::SellerArgs {
             max_concurrent_requests_per_deal:
                 dexdo_core::params::SELLER_MAX_CONCURRENT_REQUESTS_PER_DEAL,
+            provider_stream_first_output_timeout:
+                dexdo_core::params::SELLER_PROVIDER_FIRST_OUTPUT_TIMEOUT_SECS,
+            provider_non_stream_response_timeout: std::num::NonZeroU64::new(
+                dexdo_core::params::UPSTREAM_UNSTREAMED_RESPONSE_TIMEOUT.as_secs(),
+            )
+            .unwrap(),
             mock: crate::cli::args::MockFlags {
                 mock_model: true,
                 mock_chain: true,
@@ -11537,6 +12454,12 @@ mod tests {
         let args = crate::cli::args::SellerArgs {
             max_concurrent_requests_per_deal:
                 dexdo_core::params::SELLER_MAX_CONCURRENT_REQUESTS_PER_DEAL,
+            provider_stream_first_output_timeout:
+                dexdo_core::params::SELLER_PROVIDER_FIRST_OUTPUT_TIMEOUT_SECS,
+            provider_non_stream_response_timeout: std::num::NonZeroU64::new(
+                dexdo_core::params::UPSTREAM_UNSTREAMED_RESPONSE_TIMEOUT.as_secs(),
+            )
+            .unwrap(),
             mock: crate::cli::args::MockFlags {
                 mock_model: true,
                 mock_chain: true,
@@ -11895,6 +12818,12 @@ mod tests {
         crate::cli::args::SellerArgs {
             max_concurrent_requests_per_deal:
                 dexdo_core::params::SELLER_MAX_CONCURRENT_REQUESTS_PER_DEAL,
+            provider_stream_first_output_timeout:
+                dexdo_core::params::SELLER_PROVIDER_FIRST_OUTPUT_TIMEOUT_SECS,
+            provider_non_stream_response_timeout: std::num::NonZeroU64::new(
+                dexdo_core::params::UPSTREAM_UNSTREAMED_RESPONSE_TIMEOUT.as_secs(),
+            )
+            .unwrap(),
             mock: crate::cli::args::MockFlags {
                 mock_model: true,
                 mock_chain: true,
@@ -12313,25 +13242,19 @@ mod tests {
         assert!(
             advance.contains("apply_seller_terminal_policy")
                 && advance.contains("is_err_not_open(&error)")
-                && advance.contains("classify_by_fact_advance_failure")
-                && advance.contains("apply_seller_dispute_policy"),
+                && advance.contains("classify_by_fact_advance_failure"),
             "ERR_NOT_OPEN must be classified before the seller turns it into a process fault"
         );
-        let classify = advance
-            .find("classify_by_fact_advance_failure")
-            .expect("ERR_NOT_OPEN classifier present");
-        let policy = advance
-            .find("apply_seller_dispute_policy")
-            .expect("non-ERR_NOT_OPEN dispute policy fallback present");
+        assert!(source.contains("OpenedDealPlan::Disputed =>"));
         assert!(
-            classify < policy,
-            "unsafe ERR_NOT_OPEN must return a money-path fault before generic dispute policy can consume it"
+            source.contains("apply_confirmed_seller_dispute(chain.as_ref(), &tc, &seller_policy")
         );
         assert!(body.contains("run_seller_pool"));
     }
 
     include!("seller_1057_shutdown_tests.rs");
     include!("seller_2047_nonce_tests.rs");
+    include!("seller_2208_lineage_tests.rs");
     include!("seller_2246_multi_note_tests.rs");
 
     include!("seller_1773_shutdown_drain_tests.rs");

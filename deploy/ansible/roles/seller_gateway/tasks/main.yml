@@ -1,0 +1,59 @@
+---
+# The seller gateway, in deployment order. Each is its own file, in the order they
+# have to happen: nothing below works until everything above it did.
+#
+#   assert   the variables this host must have
+#   release  verify release artifacts on the controller (release mode only)
+#   config   directories, .env, models.json, policy.json, the provider key
+#   client   the dexdo binary, the network manifest, server.sh
+#   manager  which process manager owns the seller, and its unit
+#   market   the market -- the ONE step that can spend SHELL, off by default
+#   service  start, and restart only when explicitly asked
+#
+# config comes before client because it owns the directory tree, and client
+# writes into it.
+#
+# SPENDING. By default exactly one step can spend SHELL -- `market`, and only with
+# seller_gateway_allow_bringup=true AND no state/market.json. It is off by
+# default, so a bare run cannot provision, and the absent-market condition
+# means a flagged run cannot provision twice. That second lock matters: a
+# TokenContract's address is deterministic from (sellerPubkey, nonce), so a
+# re-run under a used nonce reuses that contract and the seller then refuses
+# to start on a terms mismatch -- we have had exactly that failure.
+# Explicit seller_gateway_auto_replenish=1 also authorizes future sequential
+# provisions by server.sh after a fully consumed, normally settled AON deal.
+#
+# Still NOT here, and will not be:
+#
+#   `server.sh notes` / `reprovision`. Minting wants the funding wallet's
+#   spending key on the box, and there is no reason to put it on a rented
+#   machine: mint where the wallet lives, carry only the pool. `reprovision`
+#   tears down a live market, which is never something a converging playbook
+#   should decide on its own.
+#
+#   state/pn_pool.json. This role does not read, write or copy it -- it only
+#   keeps its mode at 0600 if it is already there. It holds
+#   owner_secret_key_hex, and a RealNote is a single key, not an HD tree:
+#   losing that file loses the note.
+
+- name: Assert this host is configured
+  ansible.builtin.import_tasks: assert.yml
+
+- name: Prepare release artifacts before configuring the gateway
+  ansible.builtin.import_tasks: release.yml
+  when: seller_gateway_cli_source == 'release'
+
+- name: Render the configuration
+  ansible.builtin.import_tasks: config.yml
+
+- name: Deliver the client and the manifest
+  ansible.builtin.import_tasks: client.yml
+
+- name: Set up the process manager
+  ansible.builtin.import_tasks: manager.yml
+
+- name: Provision the market when explicitly allowed
+  ansible.builtin.import_tasks: market.yml
+
+- name: Start or restart the seller
+  ansible.builtin.import_tasks: service.yml

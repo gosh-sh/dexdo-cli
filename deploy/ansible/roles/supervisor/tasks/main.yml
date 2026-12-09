@@ -1,0 +1,77 @@
+---
+
+- name: Check whether supervisord is already running
+  ansible.builtin.command: pgrep -x supervisord
+  register: _supd
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Install supervisor only if absent
+  become: yes
+  ansible.builtin.package:
+    name: supervisor
+    state: present
+  when:
+    - _supd.rc != 0
+    - supervisor_install | bool
+
+# Nothing here is a hard requirement: server.sh runs under its own
+# setsid+nohup without supervisord, and the seller gateway can take a systemd
+# unit instead. So a host without it is a choice to report, not a failure to
+# stop the play on.
+- name: Report that this host has no supervisord and will not get one
+  ansible.builtin.debug:
+    msg:
+      - "no supervisord, and supervisor_install is false -- leaving the host alone"
+      - "the seller gateway picks its own manager: seller_gateway_process_manager"
+  when:
+    - _supd.rc != 0
+    - not (supervisor_install | bool)
+
+- name: Report that supervisord is running and left alone
+  ansible.builtin.debug:
+    msg: "supervisord already running (pid {{ _supd.stdout_lines[0] }}) - leaving it alone, it owns the model"
+  when: _supd.rc == 0
+
+# True when supervisord is on this host, or is about to be. Everything below
+# is about WHERE its configs live, which is a meaningless question otherwise.
+- name: Record whether supervisord is in play on this host
+  ansible.builtin.set_fact:
+    supervisor_present: "{{ _supd.rc == 0 or (supervisor_install | bool) }}"
+
+- name: Look for the supervisord config directory
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  register: _dirs
+  loop:
+    - /etc/supervisor/conf.d
+    - /etc/supervisord.d
+    - /etc/supervisor.d
+  when:
+    - supervisor_present | bool
+    - supervisor_conf_dir | length == 0
+
+- name: Record the supervisord config directory
+  ansible.builtin.set_fact:
+    supervisor_conf_dir_resolved: >-
+      {{ supervisor_conf_dir if supervisor_conf_dir | length > 0
+         else (_dirs.results | default([]) | selectattr('stat.exists', 'defined')
+                             | selectattr('stat.exists')
+                             | map(attribute='item') | list | first | default('')) }}
+  when: supervisor_present | bool
+
+- name: Fail if supervisord is here but its config directory is not
+  ansible.builtin.fail:
+    msg: >-
+      supervisord is on this host but no config directory was found. Set
+      supervisor_conf_dir in group_vars - server.sh understands the same name
+      (SUPERVISOR_CONF_DIR).
+  when:
+    - supervisor_present | bool
+    - supervisor_conf_dir_resolved | default('') | length == 0
+
+- name: Report the supervisord config directory
+  ansible.builtin.debug:
+    msg: "supervisord configs: {{ supervisor_conf_dir_resolved }} (the config itself is placed by ./server.sh supervise)"
+  when: supervisor_present | bool

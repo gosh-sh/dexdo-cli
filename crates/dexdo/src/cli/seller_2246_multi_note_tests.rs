@@ -449,20 +449,25 @@ async fn issue_2246_recovers_funded_and_resting_modes_without_guessing_other_not
 
 #[tokio::test]
 async fn issue_2246_replenishment_releases_only_the_idle_note_lock() {
-    assert_issue_2246_replenishment(false, false).await;
+    assert_issue_2246_replenishment(false, false, false).await;
 }
 
 #[tokio::test]
 async fn issue_2246_replenishment_starts_with_a_terminal_anchor() {
-    assert_issue_2246_replenishment(true, false).await;
+    assert_issue_2246_replenishment(true, false, false).await;
 }
 
 #[tokio::test]
 async fn issue_2246_replenishment_activates_the_already_installed_market_once() {
-    assert_issue_2246_replenishment(true, true).await;
+    assert_issue_2246_replenishment(true, true, false).await;
 }
 
-async fn assert_issue_2246_replenishment(terminal_at_start: bool, held: bool) {
+#[tokio::test]
+async fn issue_2299_replenishment_retries_the_same_activation_without_reprovision() {
+    assert_issue_2246_replenishment(true, true, true).await;
+}
+
+async fn assert_issue_2246_replenishment(terminal_at_start: bool, held: bool, activation_outage: bool) {
     let root = tempfile::tempdir().unwrap();
     let contracts = root.path().join("contracts.json");
     let market_path = root.path().join("market.json");
@@ -565,12 +570,19 @@ async fn assert_issue_2246_replenishment(terminal_at_start: bool, held: bool) {
     let market = deals::load_deal_handle(&persisted).unwrap().market.unwrap();
     std::fs::write(&market_path, serde_json::to_vec(&market).unwrap()).unwrap();
     let policy = pool_test_policy(1);
+    let activation_reads = AtomicU64::new(0);
     tokio::time::timeout(std::time::Duration::from_secs(25), Box::pin(seller_replenish::run(
         &seller, context, &policy, if terminal_at_start { vec![] } else { vec![first_deal] }, vec![second_deal],
         |_: String, _: String, _: u64, _: u64, _: u64| futures::future::ready(Err(anyhow::anyhow!("no residual provision"))),
         seller_replenish::Handoff { path: handoff.clone(), market_path: &market_path, market, lock: first_lock, mock_token_count: 1, hold_initial_market: held },
-        async |_| Ok((next_chain.clone() as Arc<dyn ChainBackend>, dexdo::seller::UpstreamConfig::Mock)), shutdown.as_mut(),
+        async |market: &dexdo_core::MarketManifest| {
+            assert_eq!(market, &successor);
+            let attempt = activation_reads.fetch_add(1, Ordering::Relaxed);
+            if activation_outage && attempt < 2 { return Err(ChainError::Contract("BAD_TOKEN".into()).into()); }
+            Ok((next_chain.clone() as Arc<dyn ChainBackend>, dexdo::seller::UpstreamConfig::Mock))
+        }, shutdown.as_mut(),
     ))).await.unwrap().unwrap();
+    assert_eq!(activation_reads.load(Ordering::Relaxed), if activation_outage { 3 } else { 1 });
     assert_eq!(next_chain.post_calls.load(Ordering::Relaxed), 1);
     assert_eq!(second_chain.post_calls.load(Ordering::Relaxed), 0);
     assert_eq!(second_chain.open_calls.load(Ordering::Relaxed), 0);

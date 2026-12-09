@@ -19,14 +19,14 @@ use dexdo_proto::{
     BillingUsage, Challenge, ChallengeRequest, Gateway, GatewayServer, StreamFrame, StreamRequest,
 };
 use rand::RngCore;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, watch};
-use tokio_stream::{wrappers::ReceiverStream, Stream};
+use tokio_stream::{wrappers::ReceiverStream, Stream, StreamExt};
 use tonic::{Request, Response, Status};
 
 const DELIVERY_UPDATE_LOCK: &str = "seller gateway delivery update";
@@ -227,8 +227,9 @@ pub enum AuthoritativeDeliveryEvent {
 
 /// Narrow seam for consumers that must durably reconcile request reservations with authoritative delivery.
 
-/// Implementations must record each event before returning. A recorder failure terminates the stream
-/// fail-closed; the gateway never asks the recorder to derive tokens from text, bytes, words or frames.
+/// Implementations must record each event before returning. Temporary accounting storage failures
+/// pause completion of the same validated bill; permanent failures terminate the stream fail-closed.
+/// The gateway never derives tokens from text, bytes, words or frames.
 #[allow(clippy::result_large_err)]
 pub trait AuthoritativeDeliveryRecorder: Send + Sync {
     fn record_authoritative_delivery(
@@ -431,6 +432,8 @@ impl CapacityRetry {
     }
 }
 
+type DealPauses = HashSet<(String, &'static str)>;
+
 /// Gateway state, shared across gRPC calls.
 pub struct GatewayState {
     pub auth: AuthRegistry,
@@ -447,7 +450,7 @@ pub struct GatewayState {
     upstream_uptime_tasks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     upstream_failure_tx: mpsc::UnboundedSender<UpstreamFailure>,
     upstream_failure_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<UpstreamFailure>>,
-    chain_unavailable: watch::Sender<bool>,
+    chain_unavailable: watch::Sender<DealPauses>,
     keep_serving_when_chain_unavailable: AtomicBool,
     max_concurrent_requests_per_deal: AtomicU32,
 }
@@ -477,7 +480,7 @@ impl GatewayState {
 
     fn with_capacity(upstream: UpstreamConfig, capacity: CapacityManager) -> Self {
         let (upstream_failure_tx, upstream_failure_rx) = mpsc::unbounded_channel();
-        let (chain_unavailable, _) = watch::channel(false);
+        let (chain_unavailable, _) = watch::channel(HashSet::new());
         Self {
             auth: AuthRegistry::new(),
             limits: Mutex::new(HashMap::new()),
@@ -515,27 +518,66 @@ impl GatewayState {
     }
 
     pub fn report_chain_unavailable(&self, token_contract: &str) -> ChainUnavailableAction {
+        self.report_chain_unavailable_for(token_contract, "claim")
+    }
+
+    pub fn report_chain_unavailable_for(
+        &self,
+        token_contract: &str,
+        source: &'static str,
+    ) -> ChainUnavailableAction {
         if self
             .keep_serving_when_chain_unavailable
             .load(Ordering::Acquire)
         {
             return ChainUnavailableAction::KeepServing;
         }
-        tracing::error!(
-            event = "seller_chain_unavailable",
-            token_contract,
-            action = "stop",
-            "required chain read exhausted its retry budget; stopping seller delivery"
-        );
-        self.chain_unavailable.send_replace(true);
+        self.pause_deal(token_contract, source);
         ChainUnavailableAction::Stop
     }
 
-    fn chain_unavailable(&self) -> bool {
-        *self.chain_unavailable.borrow()
+    /// A storage pause is mandatory even when chain availability policy is keep_serving.
+    pub fn pause_deal(&self, token_contract: &str, source: &'static str) {
+        if self
+            .chain_unavailable
+            .send_if_modified(|paused| paused.insert((token_contract.to_owned(), source)))
+        {
+            tracing::warn!(
+                event = "seller_deal_paused",
+                token_contract,
+                source,
+                "seller paused this deal while required reads or accounting recover"
+            );
+        }
     }
 
-    fn subscribe_chain_unavailable(&self) -> watch::Receiver<bool> {
+    pub fn resume_deal(&self, token_contract: &str, source: &'static str) {
+        if self
+            .chain_unavailable
+            .send_if_modified(|paused| paused.remove(&(token_contract.to_owned(), source)))
+        {
+            tracing::info!(
+                event = "seller_deal_dependency_recovered",
+                token_contract,
+                source,
+                "seller recovered a required dependency for this deal"
+            );
+        }
+    }
+
+    fn deal_unavailable(&self, token_contract: &str) -> bool {
+        self.chain_unavailable
+            .borrow()
+            .iter()
+            .any(|(tc, _)| tc == token_contract)
+    }
+
+    #[cfg(test)]
+    fn chain_unavailable(&self) -> bool {
+        !self.chain_unavailable.borrow().is_empty()
+    }
+
+    fn subscribe_chain_unavailable(&self) -> watch::Receiver<DealPauses> {
         self.chain_unavailable.subscribe()
     }
 
@@ -634,7 +676,7 @@ impl GatewayState {
     /// Remove only one terminal/failed deal from the shared listener.
     pub fn unregister_stream(&self, token_contract: &str) {
         crate::telemetry::forget(token_contract);
-        if !self.chain_unavailable() {
+        if !self.deal_unavailable(token_contract) {
             self.auth.unregister(token_contract);
         }
         lock_or_recover(&self.limits, GATEWAY_LIMITS_LOCK).remove(token_contract);
@@ -686,6 +728,30 @@ impl GatewayState {
     }
 
     fn reserve_status(&self, token_contract: &str, error: ReserveError) -> Status {
+        // Reservations and the trial ceiling can hide paid remainder. Only accepted usage
+        // equal to the whole ordinary purchase proves that reconciliation cannot reopen it.
+        if matches!(error, ReserveError::Exhausted | ReserveError::OnchainLimit)
+            && self
+                .limits(token_contract)
+                .is_some_and(|limits| !limits.deal.is_subscription())
+            && self
+                .capacity
+                .snapshot(&token_contract.to_string())
+                .ok()
+                .flatten()
+                .is_some_and(|snapshot| {
+                    snapshot
+                        .tokens_pending_anchor
+                        .checked_add(snapshot.local_delivered_after_anchor)
+                        == Some(snapshot.funded_tokens)
+                })
+        {
+            let mut status = Status::resource_exhausted("the funded deal budget is exhausted");
+            status
+                .metadata_mut()
+                .insert("dexdo-error-code", "deal_budget_exhausted".parse().unwrap());
+            return status;
+        }
         let default = dexdo_core::params::CAPACITY_RETRY_DEFAULT;
         let delay = if matches!(error, ReserveError::Exhausted | ReserveError::OnchainLimit) {
             self.limits(token_contract)
@@ -734,7 +800,15 @@ impl GatewayState {
     }
 
     pub fn mark_deal_terminal(&self, token_contract: &str) -> AnyResult<()> {
-        self.capacity.mark_terminal(&token_contract.to_string())
+        self.capacity.mark_terminal(&token_contract.to_string())?;
+        // Terminal proof retires every role for this deal, including a sibling cancelled by the
+        // subscription select. No stale pause may retain its authorization after unregister.
+        self.chain_unavailable.send_if_modified(|paused| {
+            let previous = paused.len();
+            paused.retain(|(tc, _)| tc != token_contract);
+            previous != paused.len()
+        });
+        Ok(())
     }
 
     #[cfg(test)]
@@ -827,7 +901,7 @@ async fn relay_counting_with_chain_availability<R>(
         Arc<AtomicU64>,
         mpsc::UnboundedSender<UpstreamFailure>,
     )>,
-    mut chain_unavailable: Option<watch::Receiver<bool>>,
+    mut chain_unavailable: Option<(String, watch::Receiver<DealPauses>)>,
     billing_grant_tokens: u64,
     billing_metrics: Option<(String, &'static str)>,
 ) where
@@ -850,15 +924,19 @@ async fn relay_counting_with_chain_availability<R>(
     };
     let mut terminal_error = None;
     let finish = 'relay: loop {
-        let event = if let Some(unavailable) = chain_unavailable.as_mut() {
-            if *unavailable.borrow() {
+        let event = if let Some((token_contract, unavailable)) = chain_unavailable.as_mut() {
+            if unavailable
+                .borrow()
+                .iter()
+                .any(|(tc, _)| tc == token_contract)
+            {
                 terminal_error = Some(chain_unavailable_status());
                 break unfinished_delivery_finish(saw_output);
             }
             tokio::select! {
                 biased;
                 changed = unavailable.changed() => {
-                    if changed.is_ok() && *unavailable.borrow() {
+                    if changed.is_ok() && unavailable.borrow().iter().any(|(tc, _)| tc == token_contract) {
                         terminal_error = Some(chain_unavailable_status());
                         break unfinished_delivery_finish(saw_output);
                     }
@@ -903,13 +981,21 @@ async fn relay_counting_with_chain_availability<R>(
                 Ok(permit) => permit,
                 Err(_) => break unfinished_delivery_finish(saw_output),
             };
-            let (charged, cumulative) = match recorder.complete_response(tokens, over_grant) {
-                Ok(charged) => charged,
-                Err(status) => {
-                    permit.send(Err(dexdo_proto::upstream_failure_status(
-                        status, saw_output,
-                    )));
-                    return;
+            let (charged, cumulative) = loop {
+                match recorder.complete_response(tokens, over_grant) {
+                    Ok(charged) => break charged,
+                    Err(status) if storage_status_retryable(&status) => {
+                        tokio::time::sleep(
+                            dexdo_core::params::ClaimConfirmationParams::canonical().poll_interval,
+                        )
+                        .await;
+                    }
+                    Err(status) => {
+                        permit.send(Err(dexdo_proto::upstream_failure_status(
+                            status, saw_output,
+                        )));
+                        return;
+                    }
                 }
             };
             if let Some((model, backend)) = &billing_metrics {
@@ -1003,10 +1089,22 @@ async fn relay_counting_with_chain_availability<R>(
         }
         drop(tx);
         while up_rx.recv().await.is_some() {}
-        if let Err(status) =
-            recorder.record_authoritative_delivery(AuthoritativeDeliveryEvent::Finished(finish))
-        {
-            tracing::error!(%status, "shared request reconciliation failed after upstream drain");
+        loop {
+            match recorder
+                .record_authoritative_delivery(AuthoritativeDeliveryEvent::Finished(finish))
+            {
+                Ok(()) => break,
+                Err(status) if storage_status_retryable(&status) => {
+                    tokio::time::sleep(
+                        dexdo_core::params::ClaimConfirmationParams::canonical().poll_interval,
+                    )
+                    .await;
+                }
+                Err(status) => {
+                    tracing::error!(%status, "shared request reconciliation failed after upstream drain");
+                    break;
+                }
+            }
         }
         return;
     }
@@ -1022,12 +1120,29 @@ async fn relay_counting_with_chain_availability<R>(
 
 fn chain_unavailable_status() -> Status {
     Status::failed_precondition(
-        "SELLER_CHAIN_UNAVAILABLE: required chain read exhausted its retry budget; restore chain access and restart the seller",
+        "SELLER_CHAIN_UNAVAILABLE: this deal is paused while required chain reads recover; retry on the same deal",
     )
 }
 
-fn capacity_status(error: impl std::fmt::Display) -> Status {
-    Status::data_loss(format!("seller deal capacity persistence failed: {error}"))
+fn capacity_status(error: anyhow::Error) -> Status {
+    if super::storage_unavailable(&error) {
+        let mut status = Status::unavailable(format!(
+            "seller accounting storage temporarily unavailable: {error:#}"
+        ));
+        status
+            .metadata_mut()
+            .insert("dexdo-storage-unavailable", "true".parse().unwrap());
+        status
+    } else {
+        Status::data_loss(format!("seller deal capacity persistence failed: {error}"))
+    }
+}
+
+fn storage_status_retryable(status: &Status) -> bool {
+    status
+        .metadata()
+        .get("dexdo-storage-unavailable")
+        .is_some_and(|value| value == "true")
 }
 
 fn reserve_status(error: ReserveError, delay: std::time::Duration) -> Status {
@@ -1053,7 +1168,7 @@ fn reserve_status(error: ReserveError, delay: std::time::Duration) -> Status {
         ReserveError::UnknownDeal | ReserveError::Terminal => {
             Status::failed_precondition(error.to_string())
         }
-        ReserveError::InvalidState(_) => capacity_status(error),
+        ReserveError::InvalidState(error) => capacity_status(error),
     };
     if status.code() == tonic::Code::ResourceExhausted {
         let milliseconds = u64::try_from(delay.as_nanos().div_ceil(1_000_000))
@@ -1180,6 +1295,18 @@ impl Gateway for GatewayService {
         &self,
         request: Request<StreamRequest>,
     ) -> Result<Response<Self::OpenStreamStream>, Status> {
+        self.open_stream_request(request)
+            .await
+            .map_err(crate::proxy_status::seller_local_error)
+    }
+}
+
+impl GatewayService {
+    #[allow(clippy::result_large_err)]
+    async fn open_stream_request(
+        &self,
+        request: Request<StreamRequest>,
+    ) -> Result<Response<FrameStream>, Status> {
         let req = request.into_inner();
         // The billing-grant gate runs before signature verification consumes the single-use nonce
         // and before capacity or upstream observe the request.
@@ -1192,9 +1319,9 @@ impl Gateway for GatewayService {
         // refusal such a buyer answers request-scoped on every consumer path, Messages included: its
         // deal stays open until it updates.
         if req.path.is_empty() {
-            return Err(Status::resource_exhausted(
+            return Err(crate::proxy_status::seller_error(Status::resource_exhausted(
                 "this seller forwards the consumer request as received; update dexdo on the buyer",
-            ));
+            ), "http_request_error"));
         }
         if req.signature.len() != 64 {
             return Err(Status::unauthenticated("bad signature length"));
@@ -1214,7 +1341,7 @@ impl Gateway for GatewayService {
         // (challenge_bytes is used both here and on the buyer's side -- the same domain.)
         let _ = challenge_bytes(&req.token_contract, &req.nonce);
 
-        if self.state.chain_unavailable() {
+        if self.state.deal_unavailable(&req.token_contract) {
             return Err(chain_unavailable_status());
         }
 
@@ -1293,12 +1420,13 @@ impl Gateway for GatewayService {
                 delivery: delivered,
             },
             Some(failure_context),
-            Some(chain_unavailable),
+            Some((req.token_contract, chain_unavailable)),
             effective_billing_grant,
             billing_metrics,
         ));
 
-        let stream = ReceiverStream::new(rx);
+        let stream = ReceiverStream::new(rx)
+            .map(|item| item.map_err(crate::proxy_status::seller_local_error));
         Ok(Response::new(Box::pin(stream)))
     }
 }
@@ -1313,6 +1441,102 @@ mod tests {
     use dexdo_core::{order_flags, LocalNote, Note, NotePubkey, SUBSCRIPTION_WEEKS, TICK_SIZE};
     use dexdo_proto::{Header, ResponseHead};
     use tokio_stream::StreamExt;
+
+    #[tokio::test]
+    async fn proxy_status_2303_gateway_rejects_bad_requests_auth_paused_and_unknown_deals() {
+        for case in [
+            "signature",
+            "signature_length",
+            "unknown",
+            "paused",
+            "grant",
+            "path",
+            "body",
+            "capacity",
+        ] {
+            let state = Arc::new(GatewayState::new());
+            let buyer = LocalNote::generate();
+            let tc = "proxy-status-gateway";
+            if case == "unknown" {
+                state.auth.register(tc, buyer.pubkey());
+            } else {
+                state
+                    .register_stream(
+                        tc,
+                        buyer.pubkey(),
+                        1,
+                        subscription_state(TICK_SIZE),
+                        ordinary_shape(TICK_SIZE + 3),
+                    )
+                    .unwrap();
+            }
+            let mut request = authorized_request(&state, &buyer, tc, 1, 100).into_inner();
+            let mut held = None;
+            let expected = match case {
+                "signature" => {
+                    request.signature[0] ^= 1;
+                    "http_request_denied"
+                }
+                "signature_length" => {
+                    request.signature.clear();
+                    "http_request_denied"
+                }
+                "unknown" => "http_request_denied",
+                "paused" => {
+                    state.report_chain_unavailable(tc);
+                    "http_request_denied"
+                }
+                "grant" => {
+                    request.billing_grant_tokens = 0;
+                    "http_request_error"
+                }
+                "path" => {
+                    request.path.clear();
+                    "http_request_error"
+                }
+                "body" => {
+                    request.body = b"not JSON".to_vec();
+                    "http_request_error"
+                }
+                "capacity" => {
+                    held = Some(
+                        state
+                            .capacity
+                            .reserve_exclusive(&tc.to_string(), 3)
+                            .unwrap(),
+                    );
+                    "connection_limit_reached"
+                }
+                _ => unreachable!(),
+            };
+            let status = GatewayService::new(state)
+                .open_stream(Request::new(request))
+                .await
+                .err()
+                .expect(case);
+            assert_eq!(
+                status
+                    .metadata()
+                    .get(crate::proxy_status::NAME)
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                format!("dexdo-seller; error={expected}"),
+                "{case}"
+            );
+            drop(held);
+        }
+        for status in [
+            capacity_status(anyhow::anyhow!("broken persistence")),
+            Status::internal("recorder"),
+        ] {
+            let status = crate::proxy_status::seller_local_error(status);
+            assert_eq!(
+                status.metadata().get(crate::proxy_status::NAME).unwrap(),
+                "dexdo-seller; error=proxy_internal_error"
+            );
+        }
+    }
 
     fn recorder(count: Arc<AtomicU64>) -> DealDelivery {
         DealDelivery {
@@ -1714,6 +1938,7 @@ mod tests {
             frame_model: "vendor--model--v1".into(),
             api_key_env: "PATH".into(),
             identity_aliases: Vec::new(),
+            ..Default::default()
         })
     }
 
@@ -2607,6 +2832,10 @@ mod tests {
                 model: "claude-provider-model".into(),
                 frame_model: "anthropic--claude--x".into(),
                 api_key_env: "PATH".into(),
+                first_output_timeout: std::time::Duration::from_secs(
+                    dexdo_core::params::SELLER_PROVIDER_FIRST_OUTPUT_TIMEOUT_SECS.get(),
+                ),
+                response_timeout: dexdo_core::params::UPSTREAM_UNSTREAMED_RESPONSE_TIMEOUT,
             }),
         );
         let routed = service
@@ -3452,6 +3681,12 @@ mod tests {
                                 model: "scripted".into(),
                                 frame_model: "m".into(),
                                 api_key_env: "PATH".into(),
+                                first_output_timeout: std::time::Duration::from_secs(
+                                    dexdo_core::params::SELLER_PROVIDER_FIRST_OUTPUT_TIMEOUT_SECS
+                                        .get(),
+                                ),
+                                response_timeout:
+                                    dexdo_core::params::UPSTREAM_UNSTREAMED_RESPONSE_TIMEOUT,
                             }),
                             "/v1/messages",
                         )
@@ -3594,6 +3829,11 @@ mod tests {
                             model: "scripted".into(),
                             frame_model: "m".into(),
                             api_key_env: "PATH".into(),
+                            first_output_timeout: std::time::Duration::from_secs(
+                                dexdo_core::params::SELLER_PROVIDER_FIRST_OUTPUT_TIMEOUT_SECS.get(),
+                            ),
+                            response_timeout:
+                                dexdo_core::params::UPSTREAM_UNSTREAMED_RESPONSE_TIMEOUT,
                         })
                     } else {
                         UpstreamConfig::OpenAi(crate::seller::OpenAiConfig {
@@ -4375,6 +4615,84 @@ mod tests {
             .unwrap();
     }
     #[test]
+    fn capacity_2155_spent_ordinary_budget_is_not_reconciliation_backpressure() {
+        let state = GatewayState::new();
+        let tc = "0:capacity-2155-spent".to_string();
+        state
+            .register_stream(
+                &tc,
+                buyer_pubkey(),
+                1,
+                subscription_state(TICK_SIZE),
+                ordinary_shape(2 * TICK_SIZE),
+            )
+            .unwrap();
+        state
+            .capacity
+            .admit_shared(&tc, TICK_SIZE as u64, std::num::NonZeroU32::MIN)
+            .unwrap()
+            .finish_with_delivery(TICK_SIZE as u64)
+            .unwrap();
+
+        // The entire funded amount is spent both before and after the last claim's readback.
+        for pending in [TICK_SIZE, 2 * TICK_SIZE] {
+            state
+                .reconcile_ordinary_capacity(&tc, subscription_state(pending))
+                .unwrap();
+            let refusal = state
+                .capacity
+                .admit_shared(&tc, 1, std::num::NonZeroU32::MIN)
+                .err()
+                .expect("a spent deal must remain refused");
+            let status = state.reserve_status(&tc, refusal);
+            assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+            assert_eq!(
+                status.metadata().get("dexdo-error-code").unwrap(),
+                "deal_budget_exhausted"
+            );
+            assert!(!status.metadata().contains_key("dexdo-retry-after-ms"));
+            assert!(!status.metadata().contains_key("dexdo-limit"));
+        }
+    }
+
+    #[test]
+    fn capacity_2155_trial_and_subscription_limits_keep_retry_guidance() {
+        for subscription in [false, true] {
+            let state = GatewayState::new();
+            let tc = "0:capacity-2155-temporary".to_string();
+            let mut chain = subscription_state(if subscription { TICK_SIZE } else { 0 });
+            chain.probe_accepted = subscription;
+            state
+                .register_stream(
+                    &tc,
+                    buyer_pubkey(),
+                    1,
+                    chain,
+                    if subscription {
+                        subscription_shape()
+                    } else {
+                        ordinary_shape(2 * TICK_SIZE)
+                    },
+                )
+                .unwrap();
+            state
+                .capacity
+                .admit_shared(&tc, TICK_SIZE as u64, std::num::NonZeroU32::MIN)
+                .unwrap()
+                .finish_with_delivery(TICK_SIZE as u64)
+                .unwrap();
+            let refusal = state
+                .capacity
+                .admit_shared(&tc, 1, std::num::NonZeroU32::MIN)
+                .err()
+                .expect("the current authoritative ceiling is spent");
+            let status = state.reserve_status(&tc, refusal);
+            assert!(!status.metadata().contains_key("dexdo-error-code"));
+            assert!(status.metadata().contains_key("dexdo-retry-after-ms"));
+        }
+    }
+
+    #[test]
     fn retry_after_2231_labels_only_the_onchain_backlog() {
         for (error, label) in [
             (ReserveError::Concurrency, false),
@@ -4427,6 +4745,37 @@ mod tests {
     }
 
     proptest::proptest! {
+        #[test]
+        fn capacity_2155_reservations_cannot_be_mistaken_for_spent_budget(
+            charged in 0u64..=TICK_SIZE as u64,
+        ) {
+            let state = GatewayState::new();
+            let tc = "0:capacity-2155-reserved".to_string();
+            state.register_stream(
+                &tc, buyer_pubkey(), 1, subscription_state(TICK_SIZE),
+                ordinary_shape(2 * TICK_SIZE),
+            ).unwrap();
+            if charged > 0 {
+                state.capacity.reserve(&tc, charged).unwrap()
+                    .finish_with_delivery(charged).unwrap();
+            }
+            let remainder = TICK_SIZE as u64 - charged;
+            let held = (remainder > 0).then(|| state.capacity.reserve(&tc, remainder).unwrap());
+            let refusal = state.capacity.admit_shared(&tc, 1, std::num::NonZeroU32::MIN)
+                .err().expect("charged usage and the reservation occupy the whole budget");
+            let status = state.reserve_status(&tc, refusal);
+            proptest::prop_assert_eq!(
+                status.metadata().get("dexdo-error-code").is_some_and(|code| code == "deal_budget_exhausted"),
+                remainder == 0,
+            );
+            if let Some(held) = held {
+                proptest::prop_assert!(status.metadata().contains_key("dexdo-retry-after-ms"));
+                held.finish_exact().unwrap();
+                state.capacity.admit_shared(&tc, 1, std::num::NonZeroU32::MIN).unwrap()
+                    .finish_exact().unwrap();
+            }
+        }
+
         #[test]
         fn retry_after_2231_respects_contract_schedule_and_readback_margin(
             elapsed in 0u64..=500,

@@ -1,3 +1,78 @@
+## v0.15.0
+
+### Breaking Changes
+
+- The seller no longer exports `dexdo.seller.offer.isolated`. Remove dashboards
+  and alerts for that metric; use `dexdo.seller.external.call.errors` to monitor
+  failed external operations and their automatic retries.
+
+### New / Improvements
+
+- Buyer error responses include the standard `Proxy-Status` header to distinguish
+  provider, seller and buyer failures. Sellers preserve upstream records and pass
+  error provenance through `proxy-status` gRPC metadata; buyers append their own
+  record. HTTP codes, error bodies and retry guidance remain unchanged. Errors
+  after a streaming HTTP 200 has started are not covered.
+  Seller credential refusals are identified as configuration errors. Error origins
+  are preserved during identity verification and local protocol refusals; legacy
+  seller statuses without provenance remain relay records.
+- Sellers can set `--provider-stream-first-output-timeout <SECONDS>` to allow a
+  slower first streaming output, and `--provider-non-stream-response-timeout <SECONDS>`
+  to allow a slower complete response for `stream: false`. Defaults are 300 and
+  600 seconds respectively. Both limits are independent of each other and of health
+  checks; buyers cannot override them. The streaming limit stops after output starts.
+  The non-streaming limit includes headers and the full body; partial data does not
+  restart it. Timeout diagnostics identify the limit, its duration and the expired stage.
+
+### Fixes
+
+- Buyer reference verification accepts a seller answer when it matches any of up
+  to four reference responses, reducing false model-substitution disputes when
+  the same model produces different answers. Only one seller probe is paid;
+  additional reference calls use the buyer's own provider API key.
+- Seller restarts no longer stop paid deals when a previously linked residual
+  offer is unavailable and its closing receipt cannot be confirmed. Saved
+  successor links still prevent the same remaining capacity from being offered
+  twice.
+- Sellers now wait up to 600 seconds for a complete non-streamed provider response
+  and 300 seconds for the first streaming output by default, up from 180 and 60
+  seconds. Slow responses have more time to arrive after updating and restarting
+  the seller. Set `--provider-non-stream-response-timeout` or
+  `--provider-stream-first-output-timeout` to override these defaults.
+- Sellers retain paid deals and retry failed blockchain operations without an
+  attempt limit, including rejected claims and opens. After the dependency
+  recovers, the same deal resumes automatically without an operator restart.
+  Unknown historical fills no longer delay known paid deals while their state
+  is being recovered. Initial history reads and discovered-fill checks remain
+  pending after other deals finish.
+  Seller startup also recovers failed registry and readiness reads; confirmed
+  invalid contract pins or model identities still refuse startup.
+  A failed read attempt within the existing retry budget does not interrupt
+  delivery. An unreachable advertised gateway still refuses a fresh offer and
+  exits with an explicit error.
+- Buyers now distinguish a fully spent ordinary purchase reported by an updated
+  seller from temporary capacity backpressure, including during model identity
+  verification. They return `deal_budget_exhausted`
+  without a misleading capacity retry delay, or `renewal_pending` when continued
+  purchasing was already authorized. Both peers must update for this distinction.
+- Sellers use fewer blockchain reads when restoring paid deals after restart.
+  Saved fill accounting is reused, while older deals without it still recover
+  from the full owner history.
+- Sellers automatically resume paid deals after temporary blockchain read or local
+  accounting storage failures, preserving accepted usage on the same deal.
+  Recovery no longer requires a new purchase or a seller restart, and other
+  deals remain available while the affected deal waits for recovery.
+- Sellers now recover an existing chain of partially sold offers after restart,
+  including completed intermediate deals, without trying to deploy a used deal again
+  or offering the same remaining capacity twice. Paid deals continue to be served.
+- Buyers keep serving open deals when background chain reads fail and keep
+  retrying those reads. Read errors no longer leave the local API permanently
+  returning HTTP 410. A confirmed missing account or closed deal still stops
+  serving.
+- While `note deploy` or `note topup` waits for funds, partial top-ups now show how much
+  arrived since the previous balance check and how much more to send.
+- Valid blockchain producer redirects no longer fail with `invalid thread_id`, which could interrupt an active deal.
+
 ## v0.14.0
 
 ### Breaking Changes

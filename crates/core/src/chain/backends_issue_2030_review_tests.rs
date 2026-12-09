@@ -1,6 +1,8 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+include!("backends_2294_confirmation_tests.rs");
+
 fn pending() -> DealChainState {
     DealChainState {
         funded: true,
@@ -47,7 +49,7 @@ async fn confirmation_keeps_genuine_errors_and_other_bool_timeouts() {
     .await
     .unwrap_err();
     assert!(matches!(error, ChainError::Contract(_)));
-    let error = wait_tc_bool_with(&tc, "probeAccepted", true, || async { Ok(Some(pending())) })
+    let error = wait_tc_bool_with(&tc, "funded", false, || async { Ok(Some(pending())) })
         .await
         .unwrap_err();
     assert!(matches!(error, ChainError::Chain(_)));

@@ -599,24 +599,25 @@ async fn issue_2096_shutdown_reconciles_the_unobserved_successor() {
 }
 
 #[tokio::test]
-async fn issue_2096_contract_rejection_is_not_an_outage_retry() {
+async fn issue_2299_rejected_offer_recovers_without_duplicate_capacity() {
     let mut backend = issue_2096_backend(86);
     backend.reject_post = true;
     backend.post_failures.store(1, Ordering::SeqCst);
     let seller = relist_seller().await;
     wait_for_gateway_ready(&seller).await;
-    let outcome = issue_2096_run(&backend, &seller, std::future::pending()).await;
+    let outcome = issue_2096_run(&backend, &seller, issue_2096_wait_for_post(&backend, 2)).await;
     assert!(
         matches!(
             outcome,
             RestingSellerOutcome::Stopped {
-                reason: RestingStopReason::Watcher(_),
+                reason: RestingStopReason::Shutdown,
                 ..
             }
         ),
         "{outcome:?}"
     );
-    assert_eq!(backend.posts.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.posts.load(Ordering::SeqCst), 2);
+    assert_eq!(backend.max_rows_seen.load(Ordering::SeqCst), 1);
     seller.server_task.abort();
 }
 

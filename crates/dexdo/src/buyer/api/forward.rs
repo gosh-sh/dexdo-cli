@@ -6,6 +6,7 @@
 //! ([`ModelCheck`]). It writes into a response only when the seller's stream breaks or the check
 //! bails mid-answer: then it ends the answer in the client's format.
 
+use super::error::capacity_rejection;
 use super::stream::{FrameDriver, FrameNext, StreamError, StreamFacts};
 use super::{
     aggregate_body_response, attach_request_id, capacity_response, consumer_request_id,
@@ -19,6 +20,7 @@ use crate::api_format::{
 };
 use crate::buyer::verify::{ModelCheck, Verdict};
 use crate::buyer::SellerApiMismatch;
+use crate::proxy_status;
 use axum::body::{Body, Bytes};
 use axum::extract::{rejection::BytesRejection, State};
 use axum::response::{IntoResponse, Response};
@@ -75,6 +77,15 @@ async fn handle(
 ) -> Response {
     let request_id = consumer_request_id();
     let response = handle_with_id(state, format, headers, body, request_id.clone()).await;
+    let response = if response.status().is_client_error() || response.status().is_server_error() {
+        if response.headers().contains_key(proxy_status::NAME) {
+            response
+        } else {
+            proxy_status::buyer_error(response, "http_request_denied")
+        }
+    } else {
+        response
+    };
     attach_request_id(response, &request_id)
 }
 
@@ -120,7 +131,7 @@ fn deal_init_rejection(error: &DealInitError, anthropic: bool) -> Response {
 }
 
 fn mismatch_rejection(mismatch: &SellerApiMismatch, anthropic: bool) -> Response {
-    match mismatch {
+    let response = match mismatch {
         SellerApiMismatch::Outdated => ConsumerError::new(
             ConsumerErrorCode::SellerUpdateRequired,
             mismatch.to_string(),
@@ -130,13 +141,30 @@ fn mismatch_rejection(mismatch: &SellerApiMismatch, anthropic: bool) -> Response
             ConsumerError::new(ConsumerErrorCode::UnsupportedApiPath, mismatch.to_string())
                 .response(StatusCode::BAD_REQUEST, anthropic)
         }
-    }
+    };
+    proxy_status::buyer_error(response, "http_protocol_error")
 }
 
 fn seller_request_refusal(error: &anyhow::Error) -> Option<&tonic::Status> {
     error
         .downcast_ref::<tonic::Status>()
         .filter(|status| status.code() == tonic::Code::InvalidArgument)
+}
+
+fn open_error_response(response: Response, error: &anyhow::Error) -> Response {
+    if let Some(http) = error.downcast_ref::<crate::buyer::VerificationHttpError>() {
+        return proxy_status::buyer_http(response, &http.headers);
+    }
+    if let Some(interrupted) = error.downcast_ref::<crate::buyer::OpenStreamInterrupted>() {
+        return proxy_status::buyer_grpc(response, &interrupted.0);
+    }
+    if let Some(status) = error.downcast_ref::<tonic::Status>() {
+        return proxy_status::buyer_grpc(response, status);
+    }
+    proxy_status::buyer_error(
+        response,
+        proxy_status::transport_error(error.as_ref(), "connection_timeout"),
+    )
 }
 
 async fn handle_with_id(
@@ -242,7 +270,7 @@ async fn handle_with_id(
             capability_heartbeat,
         )
         .await;
-        return reject(StatusCode::BAD_GATEWAY, &reason, anthropic);
+        return open_error_response(reject(StatusCode::BAD_GATEWAY, &reason, anthropic), &error);
     }
     request_guard.complete();
     // Session-scoped lifecycle: once the local deal is closed (terminal settlement landed or policy
@@ -296,6 +324,14 @@ async fn handle_with_id(
                 .unwrap_or_else(|| error.response(StatusCode::SERVICE_UNAVAILABLE, anthropic))
         } else if let Some(mismatch) = reason.downcast_ref::<SellerApiMismatch>() {
             mismatch_rejection(mismatch, anthropic)
+        } else if is_capacity_backpressure(&reason) {
+            request_guard.complete();
+            let refusal = capacity_rejection(&reason);
+            if refusal.code == ConsumerErrorCode::DealBudgetExhausted {
+                state.budget_rejection(refusal, anthropic)
+            } else {
+                capacity_response(&reason, anthropic)
+            }
         } else {
             reject(
                 StatusCode::BAD_GATEWAY,
@@ -312,7 +348,21 @@ async fn handle_with_id(
             response.status().as_u16(),
             "content_verification",
         );
-        return response;
+        return if reason.downcast_ref::<ConsumerError>().is_some()
+            || reason.downcast_ref::<SellerApiMismatch>().is_some()
+        {
+            response
+        } else if reason.downcast_ref::<tonic::Status>().is_some()
+            || reason.is::<crate::buyer::VerificationHttpError>()
+            || reason.is::<dexdo_core::DexdoError>()
+            || reason
+                .downcast_ref::<crate::buyer::OpenStreamInterrupted>()
+                .is_some()
+        {
+            open_error_response(response, &reason)
+        } else {
+            proxy_status::buyer_error(response, "http_protocol_error")
+        };
     }
     let billing_grant_tokens = request_guard.remaining_grant();
     if billing_grant_tokens == 0 {
@@ -389,13 +439,16 @@ async fn handle_with_id(
                 let response = mismatch_rejection(mismatch, anthropic);
                 (response.status(), response)
             } else if is_capacity_backpressure(&error) {
-                // The seller answered, and its answer was "not yet" -- request-scoped, not a dead
-                // gateway. The local caller retries; the deal is left alone.
+                // A seller capacity refusal is request-scoped. A typed spent purchase follows
+                // the existing budget/renewal guidance; temporary refusals keep their retry hint.
                 request_guard.complete();
-                (
-                    StatusCode::TOO_MANY_REQUESTS,
-                    capacity_response(&error, anthropic),
-                )
+                let refusal = capacity_rejection(&error);
+                let response = if refusal.code == ConsumerErrorCode::DealBudgetExhausted {
+                    state.budget_rejection(refusal, anthropic)
+                } else {
+                    capacity_response(&error, anthropic)
+                };
+                (response.status(), response)
             } else {
                 let reason = upstream_open_failure(
                     &deal,
@@ -419,7 +472,11 @@ async fn handle_with_id(
                 status.as_u16(),
                 "upstream_open",
             );
-            return response;
+            return if error.downcast_ref::<SellerApiMismatch>().is_some() {
+                response
+            } else {
+                open_error_response(response, &error)
+            };
         }
     };
 
@@ -585,7 +642,10 @@ async fn pre_head_failure(
             "upstream_capacity",
         );
         if let StreamError::Upstream(status) = &error {
-            return capacity_response(&anyhow::Error::new(status.clone()), anthropic);
+            return error.proxy_response(capacity_response(
+                &anyhow::Error::new(status.clone()),
+                anthropic,
+            ));
         }
     }
     let action = handle_stream_error_policy(deal, 0, &error).await;
@@ -602,15 +662,17 @@ async fn pre_head_failure(
         "upstream_stream",
     );
     if error.is_retryable_upstream() {
-        return error
-            .retryable_rejection()
-            .response(StatusCode::BAD_GATEWAY, anthropic);
+        return error.proxy_response(
+            error
+                .retryable_rejection()
+                .response(StatusCode::BAD_GATEWAY, anthropic),
+        );
     }
-    reject(
+    error.proxy_response(reject(
         StatusCode::BAD_GATEWAY,
         &format!("stream error: {error}"),
         anthropic,
-    )
+    ))
 }
 
 /// The provider's response headers, as the client receives them.
@@ -839,7 +901,9 @@ async fn whole_answer(
                 if !success || frames > 1 {
                     continue;
                 }
-                match accept_whole_body(&context, &check, &body, &mut request_guard).await {
+                match accept_whole_body(&context, &check, &body, &mut request_guard, &head.headers)
+                    .await
+                {
                     Ok(Some((complete, received))) => {
                         facts = Some(complete);
                         output = received;
@@ -874,10 +938,13 @@ async fn whole_answer(
             0,
             0,
         );
-        return aggregate_body_response(request_guard, delivery, headers, body);
+        return proxy_status::buyer_http(
+            aggregate_body_response(request_guard, delivery, headers, body),
+            &head.headers,
+        );
     }
     if success && facts.is_none() && frames > 1 && body.len() <= UPSTREAM_RESPONSE_BODY_MAX_BYTES {
-        match accept_whole_body(&context, &check, &body, &mut request_guard).await {
+        match accept_whole_body(&context, &check, &body, &mut request_guard, &head.headers).await {
             Ok(Some((complete, received))) => {
                 facts = Some(complete);
                 output = received;
@@ -898,7 +965,15 @@ async fn whole_answer(
     }
     let facts = match (stream_error, facts) {
         (Some(error), _) => {
-            return whole_answer_failure(&context, request_guard, error, output, anthropic).await;
+            return whole_answer_failure(
+                &context,
+                request_guard,
+                error,
+                output,
+                anthropic,
+                &head.headers,
+            )
+            .await;
         }
         (None, Some(facts)) => facts,
         (None, None) => {
@@ -912,6 +987,7 @@ async fn whole_answer(
                 StreamError::protocol_error(error),
                 0,
                 anthropic,
+                &head.headers,
             )
             .await;
         }
@@ -923,17 +999,41 @@ async fn whole_answer(
             let error = StreamError::protocol_error(
                 "terminal billing usage has no preceding delivered output",
             );
-            return whole_answer_failure(&context, request_guard, error, output, anthropic).await;
+            return whole_answer_failure(
+                &context,
+                request_guard,
+                error,
+                output,
+                anthropic,
+                &head.headers,
+            )
+            .await;
         }
         None => {
             let error =
                 StreamError::protocol_error("response stream ended without terminal billing usage");
-            return whole_answer_failure(&context, request_guard, error, output, anthropic).await;
+            return whole_answer_failure(
+                &context,
+                request_guard,
+                error,
+                output,
+                anthropic,
+                &head.headers,
+            )
+            .await;
         }
     };
     if let Err(error) = request_guard.record_billing(deal, usage) {
         let error = StreamError::protocol_error(error);
-        return whole_answer_failure(&context, request_guard, error, output, anthropic).await;
+        return whole_answer_failure(
+            &context,
+            request_guard,
+            error,
+            output,
+            anthropic,
+            &head.headers,
+        )
+        .await;
     }
     if visible == 0 {
         request_guard.observe_policy_failure(ClosureCategory::EmptyStream);
@@ -951,10 +1051,14 @@ async fn whole_answer(
             output,
         );
         request_guard.report_delivery(delivery);
-        return reject(
-            StatusCode::BAD_GATEWAY,
-            "upstream produced no assistant text",
-            anthropic,
+        return proxy_status::buyer_http_error(
+            reject(
+                StatusCode::BAD_GATEWAY,
+                "upstream produced no assistant text",
+                anthropic,
+            ),
+            &head.headers,
+            "http_protocol_error",
         );
     }
     request_guard.complete();
@@ -986,6 +1090,7 @@ async fn accept_whole_body(
     check: &ModelCheck,
     body: &[u8],
     request_guard: &mut ConsumerRequestGuard,
+    head_headers: &[Header],
 ) -> Result<Option<(ResponseFacts, u64)>, WholeBodyStop> {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
         return Ok(None);
@@ -1006,10 +1111,14 @@ async fn accept_whole_body(
             0,
         );
         request_guard.report_delivery(delivery);
-        return Err(WholeBodyStop::Refused(reject(
-            StatusCode::BAD_GATEWAY,
-            &format!("model identity verification failed: {reason}"),
-            context.format == ApiFormat::Messages,
+        return Err(WholeBodyStop::Refused(proxy_status::buyer_http_error(
+            reject(
+                StatusCode::BAD_GATEWAY,
+                &format!("model identity verification failed: {reason}"),
+                context.format == ApiFormat::Messages,
+            ),
+            head_headers,
+            "http_protocol_error",
         )));
     }
     let output = u64::from(facts.has_output());
@@ -1028,6 +1137,7 @@ async fn whole_answer_failure(
     error: StreamError,
     received: u64,
     anthropic: bool,
+    head_headers: &[Header],
 ) -> Response {
     let deal = &context.deal;
     request_guard.observe_upstream_failure();
@@ -1043,11 +1153,11 @@ async fn whole_answer_failure(
             received,
         );
         request_guard.report_delivery(delivery);
-        return ConsumerError::new(
+        return error.proxy_response_with_headers(ConsumerError::new(
             ConsumerErrorCode::DealCapacityUnavailable,
             format!("the deal has no delivery capacity for this request yet; retry after seller capacity reconciliation: {error}"),
         )
-        .response(StatusCode::TOO_MANY_REQUESTS, anthropic);
+        .response(StatusCode::TOO_MANY_REQUESTS, anthropic), head_headers);
     }
     let action = handle_stream_error_policy(deal, received, &error).await;
     if action == StreamErrorPolicyAction::RequestScoped {
@@ -1064,13 +1174,19 @@ async fn whole_answer_failure(
     );
     request_guard.report_delivery(delivery);
     if received == 0 && error.is_retryable_upstream() {
-        return error
-            .retryable_rejection()
-            .response(StatusCode::BAD_GATEWAY, anthropic);
+        return error.proxy_response_with_headers(
+            error
+                .retryable_rejection()
+                .response(StatusCode::BAD_GATEWAY, anthropic),
+            head_headers,
+        );
     }
-    reject(
-        StatusCode::BAD_GATEWAY,
-        &format!("stream error: {error}"),
-        anthropic,
+    error.proxy_response_with_headers(
+        reject(
+            StatusCode::BAD_GATEWAY,
+            &format!("stream error: {error}"),
+            anthropic,
+        ),
+        head_headers,
     )
 }

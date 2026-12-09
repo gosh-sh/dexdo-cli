@@ -14,7 +14,7 @@ use anyhow::{anyhow, Result};
 use dexdo_core::{
     params::{
         SampleAlgorithm, DEFAULT_SPOTCHECK_PROBE, DEFAULT_SPOTCHECK_THRESHOLD,
-        REFERENCE_SAMPLE_SEED, REFERENCE_TOP_K,
+        REFERENCE_SAMPLE_SEED, REFERENCE_TOP_K, SPOTCHECK_REFERENCE_MAX_ATTEMPTS,
     },
     ChainBackend, Handover, LocalNote, Note, TokenContract,
 };
@@ -43,6 +43,19 @@ impl std::fmt::Display for OpenStreamInterrupted {
 }
 
 impl std::error::Error for OpenStreamInterrupted {}
+
+/// The provider's verification refusal, kept typed until the consumer response is rendered.
+#[derive(Debug)]
+pub(super) struct VerificationHttpError {
+    pub headers: Vec<Header>,
+    message: String,
+}
+impl std::fmt::Display for VerificationHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for VerificationHttpError {}
 
 fn gateway_temporarily_unavailable(status: &tonic::Status) -> bool {
     matches!(
@@ -264,6 +277,7 @@ impl Buyer {
             )
             .await?;
         let mut head_status = None;
+        let mut response_headers = Vec::new();
         let mut frames = SseFrames::default();
         let mut whole = Vec::new();
         let mut tokens = Vec::new();
@@ -290,6 +304,11 @@ impl Buyer {
                 if head_status.replace(head.status).is_some() {
                     anyhow::bail!("the seller stated a second response head");
                 }
+                response_headers = head
+                    .headers
+                    .into_iter()
+                    .filter(|header| header.name.eq_ignore_ascii_case(crate::proxy_status::NAME))
+                    .collect();
                 continue;
             }
             if let Some(usage) = frame.usage {
@@ -363,10 +382,14 @@ impl Buyer {
             return Err(status.into());
         }
         if let Some(status) = head_status.filter(|status| !(200..300).contains(status)) {
-            anyhow::bail!(
-                "the provider answered HTTP {status}: {}",
-                String::from_utf8_lossy(&whole)
-            );
+            return Err(VerificationHttpError {
+                headers: response_headers,
+                message: format!(
+                    "the provider answered HTTP {status}: {}",
+                    String::from_utf8_lossy(&whole)
+                ),
+            }
+            .into());
         }
         let usage = terminal_usage
             .ok_or_else(|| anyhow!("response stream ended without terminal billing usage"))?;
@@ -497,14 +520,15 @@ impl Buyer {
         ))
     }
 
-    /// **B7 full spot-check:** the buyer sends a **greedy** probe simultaneously to the
-    /// seller and to the **official reference endpoint** of the claimed exact/reference model, and
-    /// compares their normalized leading-word prefix ([`verify::prefix_agreement`]). The common
-    /// prefix must cover at least the canonical fraction of the full reference; agreement below it
-    /// means that the model is not the one claimed -> `Bail`. No exact-model reference / no key in env
-    /// reference unavailable -> **degradation** (`Pass`, R3 -- we don't penalize the seller for the
-    /// absence/failure of our reference). The probe is a separate request (spends the tick budget),
-    /// sent over the ordinary completion path -- no audit-only API, no second channel.
+    /// **B7 full spot-check:** the buyer sends one **greedy** probe to the seller, then
+    /// up to [`SPOTCHECK_REFERENCE_MAX_ATTEMPTS`] to the **official reference endpoint** of the
+    /// claimed exact/reference model, comparing normalized leading-word prefixes
+    /// ([`verify::prefix_agreement`]). A common prefix covering at least the canonical fraction of
+    /// any reference passes immediately; successful references all below it -> `Bail`.
+    /// No exact-model reference / no key in env / all reference attempts fail -> **degradation**
+    /// (`Pass`, R3 -- we don't penalize the seller for the absence/failure of our reference).
+    /// The probe is a separate request (spends the tick budget), sent over the ordinary completion
+    /// path -- no audit-only API, no second channel.
 
     /// It is NOT, however, indistinguishable to the seller: the probe carries the profile's
     /// greedy controls (`temperature: 0` plus its reproducibility field) and the probe prompt itself is
@@ -570,21 +594,30 @@ impl Buyer {
         let seller_content = outcome.tokens.join("");
         let seller_reasoning = outcome.reasoning.join("");
         let seller_response = content_or_reasoning(&seller_content, &seller_reasoning);
-        // Greedy probe to the reference. Network/endpoint failure -> degradation (our fault, not the seller's).
-        let reference_response = match reference_completion(
-            &endpoint,
-            &api_key,
-            probe,
-            u32::try_from(output_limit_tokens).unwrap_or(u32::MAX),
-        )
-        .await
-        {
-            Ok(t) => t,
-            Err(_) => return Ok(verify::Verdict::Pass),
-        };
-
-        let agreement = prefix_agreement(&seller_response, &reference_response);
-        Ok(spotcheck_verdict(agreement, DEFAULT_SPOTCHECK_THRESHOLD))
+        // The same model can return several greedy variants. Retry only our reference, never
+        // the paid seller probe. All reference calls failing still degrades (R3).
+        let mut best_agreement: Option<f64> = None;
+        for _ in 0..SPOTCHECK_REFERENCE_MAX_ATTEMPTS {
+            let Ok(reference_response) = reference_completion(
+                &endpoint,
+                &api_key,
+                probe,
+                u32::try_from(output_limit_tokens).unwrap_or(u32::MAX),
+            )
+            .await
+            else {
+                continue;
+            };
+            let agreement = prefix_agreement(&seller_response, &reference_response);
+            if agreement >= DEFAULT_SPOTCHECK_THRESHOLD {
+                return Ok(verify::Verdict::Pass);
+            }
+            best_agreement = Some(best_agreement.unwrap_or(0.0).max(agreement));
+        }
+        Ok(match best_agreement {
+            Some(agreement) => spotcheck_verdict(agreement, DEFAULT_SPOTCHECK_THRESHOLD),
+            None => verify::Verdict::Pass,
+        })
     }
 
     /// Open a gRPC channel to the gateway over TLS, pinning the fingerprint from the handover.

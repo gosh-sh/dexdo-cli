@@ -1,0 +1,40 @@
+{#
+  What the seller serves, as the client reads it. Rendered straight into
+  state/models.json.
+
+  This replaces models.json.tmpl plus the python block in `server.sh install`
+  that expanded its @VAR@ markers from .env. That indirection existed only
+  because bash has no templating; here it would be a template of a template.
+
+  `to_json` does the quoting, which is the job the python did with
+  json.dumps: a quote or a backslash inside the fingerprint prompt must not
+  break the file.
+
+  api_key_env is the NAME of the variable, never the key. The value goes to
+  secrets/upstream.env, written by `server.sh install` with umask 077.
+-#}
+{
+  "models": {
+    {{ seller_gateway_model_key | to_json }}: {
+      "frame_model": {{ seller_gateway_frame_model | to_json }},
+      "base_url": {{ seller_gateway_upstream_base_url | to_json }},
+      "served_model": {{ seller_gateway_served_model | to_json }},
+      "api_key_env": {{ seller_gateway_api_key_env | to_json }},
+      "tokenizer_family": {{ seller_gateway_tokenizer_family | to_json }},
+      "price_per_tick": {{ seller_gateway_price_per_tick | int }},
+      "identity_aliases": [
+        {{ seller_gateway_served_model | to_json }}
+      ],
+      "capabilities": {
+        "max_output_tokens": {{ seller_gateway_max_output_tokens | int }}
+      },
+      "fingerprints": [
+        {
+          "probe_prompt": {{ seller_gateway_fingerprint_prompt | trim | to_json }},
+          "expected_contains": {{ seller_gateway_fingerprint_expect | to_json }},
+          "accepts_reasoning_side_channel": false
+        }
+      ]
+    }
+  }
+}

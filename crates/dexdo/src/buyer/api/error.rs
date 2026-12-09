@@ -95,7 +95,10 @@ impl ConsumerError {
     }
 
     pub(super) fn response(&self, status: http::StatusCode, anthropic: bool) -> Response {
-        (status, axum::Json(self.body(anthropic))).into_response()
+        crate::proxy_status::buyer_error(
+            (status, axum::Json(self.body(anthropic))).into_response(),
+            "http_request_denied",
+        )
     }
 }
 
@@ -137,7 +140,10 @@ impl DealInitError {
         } else {
             http::StatusCode::SERVICE_UNAVAILABLE
         };
-        (status, axum::Json(body)).into_response()
+        crate::proxy_status::buyer_error(
+            (status, axum::Json(body)).into_response(),
+            "http_request_denied",
+        )
     }
 }
 
@@ -162,6 +168,17 @@ impl ApiState {
 /// Older sellers have no typed metadata: preserve their generic reconciliation guidance.
 pub(super) fn capacity_rejection(error: &anyhow::Error) -> ConsumerError {
     let status = error.downcast_ref::<tonic::Status>();
+    if status.is_some_and(|status| {
+        status
+            .metadata()
+            .get("dexdo-error-code")
+            .is_some_and(|code| code == "deal_budget_exhausted")
+    }) {
+        return ConsumerError::new(
+            ConsumerErrorCode::DealBudgetExhausted,
+            ORDINARY_BUDGET_EXHAUSTED,
+        );
+    }
     let busy = status.is_some_and(|status| {
         status
             .metadata()
@@ -187,13 +204,17 @@ pub(super) fn capacity_rejection(error: &anyhow::Error) -> ConsumerError {
 }
 
 pub(super) fn capacity_response(error: &anyhow::Error, anthropic: bool) -> Response {
+    let refusal = capacity_rejection(error);
+    if refusal.code == ConsumerErrorCode::DealBudgetExhausted {
+        return refusal.response(http::StatusCode::SERVICE_UNAVAILABLE, anthropic);
+    }
     let delay = error
         .downcast_ref::<tonic::Status>()
         .and_then(|status| status.metadata().get("dexdo-retry-after-ms"))
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|delay| *delay > 0);
-    capacity_limit_response(capacity_rejection(error), anthropic, delay)
+    capacity_limit_response(refusal, anthropic, delay)
 }
 
 fn capacity_limit_response(

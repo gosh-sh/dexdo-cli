@@ -241,11 +241,13 @@ async fn ambiguous_purchase_keeps_its_reconciliation_anchor() {
 
 #[test]
 fn backpressure_uses_metadata_instead_of_diagnostic_text() {
-    let legacy = anyhow::Error::new(tonic::Status::resource_exhausted("deal_busy"));
-    assert_eq!(
-        capacity_rejection(&legacy).code,
-        ConsumerErrorCode::DealCapacityUnavailable
-    );
+    for diagnostic in ["deal_busy", "deal_budget_exhausted"] {
+        let legacy = anyhow::Error::new(tonic::Status::resource_exhausted(diagnostic));
+        assert_eq!(
+            capacity_rejection(&legacy).code,
+            ConsumerErrorCode::DealCapacityUnavailable
+        );
+    }
     let mut busy = tonic::Status::resource_exhausted("unrelated wording");
     busy.metadata_mut()
         .insert("dexdo-error-code", "deal_busy".parse().unwrap());
@@ -253,6 +255,141 @@ fn backpressure_uses_metadata_instead_of_diagnostic_text() {
         capacity_rejection(&anyhow::Error::new(busy)).code,
         ConsumerErrorCode::DealBusy
     );
+}
+
+#[tokio::test]
+async fn capacity_2155_spent_seller_budget_is_not_a_temporary_retry() {
+    for path in ["/v1/chat/completions", "/v1/responses", "/v1/messages"] {
+        for stream in [false, true] {
+            for (verify, renewal) in [(false, false), (false, true), (true, false), (true, true)] {
+                let content_gate = if verify {
+                    ContentGate::probe(
+                        "dexdo-mock".into(),
+                        probe_models(
+                            "identity probe",
+                            "https://reference.invalid/v1",
+                            "DEXDO_FIXTURE_ABSENT_KEY",
+                        ),
+                    )
+                } else {
+                    ContentGate::skip()
+                };
+                let harness = weekly_route_harness_with_seller_shape(
+                    WeeklyRouteScenario {
+                        claimed: WEEK_QUOTA,
+                        subscription: false,
+                        expires_in: SUB_WEEK_LEN.as_secs(),
+                        upstream_tokens: 1,
+                        content_gate,
+                        upstream: crate::seller::UpstreamConfig::Mock,
+                        failure_policy: BuyerApiFailurePolicy::default(),
+                        lifetime: SessionLifetimePolicy::Preserve,
+                    },
+                    Some(dexdo_core::DealSubscription {
+                        deal_flags: 0,
+                        sub_weeks: 0,
+                        week_index: 0,
+                        tokens_per_week: WEEK_QUOTA,
+                        funded_tokens: WEEK_QUOTA,
+                        tokens_paid: 0,
+                        period_start: 0,
+                        week_base_tokens: 0,
+                    }),
+                    None,
+                    renewal,
+                )
+                .await;
+                let deal = harness.deals.current().await.unwrap();
+                // The buyer's local view can lag accepted seller charges, including before B8/B7.
+                deal.token_ceiling
+                    .store(WEEK_QUOTA as u64, Ordering::SeqCst);
+                if verify {
+                    assert_eq!(
+                        crate::buyer::verify::default_probe(
+                            "dexdo-mock",
+                            deal.content_gate.models().unwrap()
+                        )
+                        .as_deref(),
+                        Some("identity probe")
+                    );
+                }
+                for _ in 0..2 {
+                    let calls = harness.seller.calls();
+                    let response = harness.send_full(path, 1, "", stream).await;
+                    let request_id = response.headers()[REQUEST_ID_HEADER]
+                        .to_str()
+                        .unwrap()
+                        .to_string();
+                    assert!(!request_id.is_empty());
+                    assert_eq!(
+                        response.status(),
+                        reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                        "{path}, stream={stream}, verify={verify}, renewal={renewal}"
+                    );
+                    assert_eq!(
+                        response.headers()["proxy-status"],
+                        "dexdo-seller; error=connection_limit_reached, dexdo-buyer"
+                    );
+                    for header in ["retry-after", "retry-after-ms", "dexdo-limit"] {
+                        assert!(!response.headers().contains_key(header));
+                    }
+                    let body = response.text().await.unwrap();
+                    let (code, action) = if renewal {
+                        ("renewal_pending", "retry_with_backoff")
+                    } else {
+                        ("deal_budget_exhausted", "new_purchase")
+                    };
+                    assert_refusal(&body, code, action, path);
+                    // Exactly one authenticated seller stream was refused, before an answer or charge.
+                    assert_eq!(harness.seller.calls(), calls + 2);
+                    let stage = tokio::time::timeout(Duration::from_secs(5), async {
+                        loop {
+                            let stage = harness
+                                .deliveries
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .find(|delivery| delivery.request_id == request_id)
+                                .map(|delivery| delivery.failure_stage);
+                            if let Some(stage) = stage {
+                                break stage;
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    assert_eq!(
+                        stage,
+                        Some(if verify {
+                            "content_verification"
+                        } else {
+                            "upstream_open"
+                        })
+                    );
+                    let current = harness.deals.current().await.unwrap();
+                    assert_eq!(current.route.token_contract, deal.route.token_contract);
+                    assert!(Arc::ptr_eq(&deal.session, &current.session));
+                    assert!(!deal.session.is_closed());
+                    assert_eq!(deal.remaining_tokens(), WEEK_QUOTA as u64);
+                    assert_eq!(deal.billable_tokens(), 0);
+                    assert_eq!(
+                        deal.content_gate.outstanding_verification_tokens(),
+                        if verify { VERIFICATION_DEBT } else { 0 }
+                    );
+                    assert_eq!(
+                        harness.seller.billed_tokens(&deal.route.token_contract),
+                        WEEK_QUOTA as u64
+                    );
+                    assert_eq!(harness.chain.foreign_money_calls(), 0);
+                    assert_eq!(harness.chain.settle_calls(), 0);
+                    assert_eq!(harness.chain.bookings(), 0);
+                    assert_eq!(harness.chain.dispute_calls(), 0);
+                }
+                harness.shutdown().await;
+            }
+        }
+    }
 }
 
 #[tokio::test]

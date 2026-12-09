@@ -28,6 +28,12 @@ fn refusal_seller_args(
     crate::cli::args::SellerArgs {
         max_concurrent_requests_per_deal:
             dexdo_core::params::SELLER_MAX_CONCURRENT_REQUESTS_PER_DEAL,
+        provider_stream_first_output_timeout:
+            dexdo_core::params::SELLER_PROVIDER_FIRST_OUTPUT_TIMEOUT_SECS,
+        provider_non_stream_response_timeout: std::num::NonZeroU64::new(
+            dexdo_core::params::UPSTREAM_UNSTREAMED_RESPONSE_TIMEOUT.as_secs(),
+        )
+        .unwrap(),
         mock: crate::cli::args::MockFlags {
             mock_model: true,
             mock_chain: true,

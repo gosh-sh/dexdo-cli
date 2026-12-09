@@ -6,7 +6,7 @@
 //! capacity reserved before contacting an upstream. Prompts, responses, keys and provider credentials never
 //! enter this file.
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context as _, Result};
 use dexdo_core::{
     order_flags as flags, params::SELLER_UNCLAIMED_BILLABLE_RISK_LIMIT, DealChainState,
     DealSubscription, TokenContract, PROBE_SEED_TOKENS, TICK_SIZE,
@@ -152,6 +152,7 @@ const CAPACITY_PERSIST_TOKEN_INTERVAL: u128 = 1_000;
 struct CapacityEntryState {
     record: DurableCapacityRecord,
     terminal: bool,
+    storage_pending: bool,
     probe_accepted: bool,
     /// Delivered tokens applied to `record` in memory but not yet written to disk by the compatibility
     /// incremental-accounting path.
@@ -169,6 +170,13 @@ impl CapacityEntry {
     /// Apply any coalesced delivered tokens to the record and make it durable for the compatibility
     /// incremental-accounting path.
     fn flush_delivered(&self, locked: &mut CapacityEntryState) -> Result<u64> {
+        if locked.storage_pending {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "a validated bill is awaiting durable storage recovery",
+            )
+            .into());
+        }
         let pending = locked.unpersisted_delivered;
         if pending == 0 {
             return Ok(0);
@@ -279,6 +287,7 @@ impl CapacityManager {
                     state: Mutex::new(CapacityEntryState {
                         record,
                         terminal: false,
+                        storage_pending: false,
                         probe_accepted: state.probe_accepted,
                         unpersisted_delivered: 0,
                         active_shared_requests: 0,
@@ -295,6 +304,13 @@ impl CapacityManager {
             .map_err(|_| anyhow!("{POISONED_LOCK_MESSAGE}: {CAPACITY_ENTRY_STATE_LOCK}"))?;
         if locked.terminal {
             bail!("TokenContract {token_contract_display} capacity is terminal");
+        }
+        if locked.storage_pending {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "a validated request bill is awaiting durable storage recovery",
+            )
+            .into());
         }
         let old = &locked.record;
         if old.funded_tokens != deal.funded_tokens {
@@ -396,6 +412,13 @@ impl CapacityManager {
         if locked.terminal || locked.record.tokens_pending_anchor != 0 {
             bail!("probe decision requires live pre-probe capacity");
         }
+        if locked.storage_pending {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "a validated bill is awaiting durable storage recovery",
+            )
+            .into());
+        }
         if delivered == 0
             || u128::from(delivered) > TICK_SIZE
             || u128::from(delivered) > locked.record.local_delivered_after_anchor
@@ -440,6 +463,9 @@ impl CapacityManager {
         if locked.terminal {
             return Err(ReserveError::Terminal);
         }
+        if locked.storage_pending {
+            return Err(ReserveError::OnchainLimit);
+        }
         validate_record(&locked.record).map_err(ReserveError::InvalidState)?;
         if locked.record.billing_backpressure
             || locked.record.local_delivered_after_anchor >= SELLER_UNCLAIMED_BILLABLE_RISK_LIMIT
@@ -470,6 +496,7 @@ impl CapacityManager {
                 remaining: amount,
                 finished: false,
                 shared: true,
+                pending_record: None,
             }),
         })
     }
@@ -526,6 +553,9 @@ impl CapacityManager {
         if locked.terminal {
             return Err(ReserveError::Terminal);
         }
+        if locked.storage_pending {
+            return Err(ReserveError::OnchainLimit);
+        }
         if !locked.record.billing_backpressure
             && (locked.active_shared_requests != 0
                 || exclusive && locked.record.outstanding_reservation != 0)
@@ -567,6 +597,7 @@ impl CapacityManager {
                 remaining: amount,
                 finished: false,
                 shared: false,
+                pending_record: None,
             }),
         })
     }
@@ -653,6 +684,7 @@ struct RequestReservation {
     remaining: u128,
     finished: bool,
     shared: bool,
+    pending_record: Option<DurableCapacityRecord>,
 }
 
 /// Request-scoped capacity authorization. An unfinished exclusive drop retains its durable
@@ -693,6 +725,13 @@ impl CapacityReservation {
         if locked.terminal {
             bail!("deal capacity became terminal");
         }
+        if locked.storage_pending && request.pending_record.is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "another request bill is awaiting durable storage recovery",
+            )
+            .into());
+        }
         let mut candidate = locked.record.clone();
         let available = CapacitySnapshot::from(&candidate).available()?;
         let charged = u128::from(tokens).min(request.remaining).min(available);
@@ -716,18 +755,51 @@ impl CapacityReservation {
                 candidate.tokens_pending_anchor + candidate.local_delivered_after_anchor,
             )?)
         };
-        if let Err(error) = persist_candidate(self.entry.path.as_deref(), &candidate) {
-            // A rename may have landed before the directory sync failed. Avoid overwriting
-            // an uncertain durable allocation with the previous capacity record.
-            locked.terminal = true;
-            return Err(error);
-        }
-        locked.record = candidate;
+        self.persist_completion(&mut request, &mut locked, candidate)?;
         locked.active_shared_requests = active_shared;
 
         request.remaining = 0;
         request.finished = true;
         Ok((charged as u64, cumulative_billable_tokens))
+    }
+
+    fn persist_completion(
+        &self,
+        request: &mut RequestReservation,
+        locked: &mut CapacityEntryState,
+        candidate: DurableCapacityRecord,
+    ) -> Result<()> {
+        let intended = request.pending_record.get_or_insert(candidate).clone();
+        if locked.storage_pending {
+            let stored = match self.entry.path.as_deref().map(load_record).transpose() {
+                Ok(stored) => stored.flatten(),
+                Err(error) => {
+                    if !super::storage_unavailable(&error) {
+                        locked.terminal = true;
+                    }
+                    return Err(error);
+                }
+            };
+            if stored
+                .as_ref()
+                .is_some_and(|record| record != &locked.record && record != &intended)
+            {
+                locked.terminal = true;
+                bail!("seller storage recovery found conflicting accounting; refusing to overwrite it");
+            }
+        }
+        if let Err(error) = persist_candidate(self.entry.path.as_deref(), &intended) {
+            if super::storage_unavailable(&error) {
+                locked.storage_pending = true;
+            } else {
+                locked.terminal = true;
+            }
+            return Err(error);
+        }
+        locked.record = intended;
+        locked.storage_pending = false;
+        request.pending_record = None;
+        Ok(())
     }
 
     pub fn amount(&self) -> u64 {
@@ -1114,7 +1186,10 @@ fn load_record(path: &Path) -> Result<Option<DurableCapacityRecord>> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(anyhow!("read seller capacity {}: {error}", path.display())),
+        Err(error) => {
+            return Err(anyhow::Error::new(error)
+                .context(format!("read seller capacity {}", path.display())))
+        }
     };
     if bytes.is_empty() {
         bail!("seller capacity {} is empty", path.display());
@@ -1132,7 +1207,7 @@ fn persist_candidate(path: Option<&Path>, record: &DurableCapacityRecord) -> Res
         .parent()
         .ok_or_else(|| anyhow!("seller capacity path {} has no parent", path.display()))?;
     std::fs::create_dir_all(parent)
-        .map_err(|error| anyhow!("create seller capacity dir {}: {error}", parent.display()))?;
+        .with_context(|| format!("create seller capacity dir {}", parent.display()))?;
     let bytes = serde_json::to_vec_pretty(record)?;
     let name = path
         .file_name()
@@ -1158,29 +1233,64 @@ fn persist_candidate(path: Option<&Path>, record: &DurableCapacityRecord) -> Res
         options.access_mode(GENERIC_WRITE | READ_CONTROL | WRITE_DAC);
         options.share_mode(FILE_SHARE_DELETE);
     }
-    let mut file = options.open(&temporary).map_err(|error| {
-        anyhow!(
-            "create seller capacity temp {}: {error}",
-            temporary.display()
-        )
-    })?;
+    #[cfg(test)]
+    fail_persist_once(path, false)?;
+    let mut file = options
+        .open(&temporary)
+        .with_context(|| format!("create seller capacity temp {}", temporary.display()))?;
     if let Err(error) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
         let _ = std::fs::remove_file(&temporary);
-        return Err(anyhow!(
-            "write seller capacity temp {}: {error}",
+        return Err(anyhow::Error::new(error).context(format!(
+            "write seller capacity temp {}",
             temporary.display()
-        ));
+        )));
     }
     if let Err(error) = atomic_replace(&temporary, path) {
         let _ = std::fs::remove_file(&temporary);
-        return Err(anyhow!(
-            "commit seller capacity {} from {}: {error}",
+        return Err(anyhow::Error::new(error).context(format!(
+            "commit seller capacity {} from {}",
             path.display(),
             temporary.display()
-        ));
+        )));
     }
+    #[cfg(test)]
+    fail_persist_once(path, true)?;
     sync_parent(parent)?;
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static PERSIST_FAILURE: std::cell::RefCell<Option<(PathBuf, bool)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn inject_storage_failure(directory: &Path, tc: &str, after_rename: bool) {
+    PERSIST_FAILURE.with(|failure| {
+        *failure.borrow_mut() = Some((
+            capacity_path(&directory.join("seller-capacity"), tc),
+            after_rename,
+        ))
+    });
+}
+
+#[cfg(test)]
+fn fail_persist_once(path: &Path, after_rename: bool) -> Result<()> {
+    PERSIST_FAILURE.with(|failure| {
+        let mut failure = failure.borrow_mut();
+        if failure
+            .as_ref()
+            .is_some_and(|(target, after)| target == path && *after == after_rename)
+        {
+            failure.take();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "injected temporary storage outage",
+            )
+            .into());
+        }
+        Ok(())
+    })
 }
 
 #[cfg(not(windows))]
@@ -1220,7 +1330,7 @@ fn atomic_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
 fn sync_parent(parent: &Path) -> Result<()> {
     std::fs::File::open(parent)
         .and_then(|directory| directory.sync_all())
-        .map_err(|error| anyhow!("sync seller capacity dir {}: {error}", parent.display()))
+        .with_context(|| format!("sync seller capacity dir {}", parent.display()))
 }
 
 #[cfg(not(unix))]
@@ -1237,10 +1347,10 @@ fn remove_if_present(path: &Path) -> Result<()> {
             Ok(())
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(anyhow!(
-            "remove terminal seller capacity {}: {error}",
+        Err(error) => Err(anyhow::Error::new(error).context(format!(
+            "remove terminal seller capacity {}",
             path.display()
-        )),
+        ))),
     }
 }
 
@@ -1279,6 +1389,7 @@ mod issue_1157_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    include!("capacity_2294_tests.rs");
     use dexdo_core::SUBSCRIPTION_WEEKS;
     use proptest::prelude::*;
     use std::sync::Barrier;
@@ -2853,6 +2964,7 @@ mod tests {
                 frame_model: "alibaba--qwen3--32b".to_string(),
                 api_key_env: "PATH".to_string(),
                 identity_aliases: vec!["Qwen/Qwen3-32B".to_string()],
+                ..Default::default()
             },
             "data: {\"model\":\"Qwen/Qwen3-32B\",\"choices\":[{\"delta\":{\"content\":\"served\"}}]}\n\n\
              data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n\

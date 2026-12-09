@@ -1227,3 +1227,264 @@ fn a_record_this_client_cannot_read_is_refused_rather_than_acted_on() {
 
 mod issue_334_explicit_hot_regressions;
 mod pr1332_retirement_regressions;
+
+/// Exercise the real wait and capture its operator output in a child test process.
+#[test]
+fn partial_top_ups_report_the_last_increase_and_remaining_need_2280() {
+    const FIXTURE: &str = "DEXDO_TEST_PARTIAL_FUNDING_2280";
+    if let Ok(case) = std::env::var(FIXTURE) {
+        let (provider_name, display) = case.split_once(':').expect("provider:display");
+        let provider_kind = match provider_name {
+            "ackinacki-wallet" => WalletProvider::AckinackiWallet,
+            "gosh-ai" => WalletProvider::GoshAi,
+            "manual" => WalletProvider::Manual,
+            _ => panic!("unexpected provider"),
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                let status = (display == "display")
+                    .then(|| crate::cli::progress::Status::new("checking the Hot"));
+                let dir = temp();
+                let binding = binding(provider_kind);
+                let unit = dexdo_core::params::SHELL_UNIT;
+                let chain = FakeChain::then_always(
+                    vec![10 * unit, 15 * unit, 15 * unit, 12 * unit, 17 * unit],
+                    350 * unit,
+                );
+                // Gas is also missing until the final reading. This makes the notice longer
+                // than an ordinary status line and proves no amount is clipped by the display.
+                for answer in chain.answers.borrow_mut().iter_mut() {
+                    answer.as_mut().expect("scripted balance").native = 0;
+                }
+                let provider = FakeProvider::new(
+                    provider_kind,
+                    RequestPresence::Executed {
+                        evidence: FundingEvidence {
+                            queue_transaction_id: Some(7),
+                            verdict: "executed".to_string(),
+                            source: "finalized TransactionSent".to_string(),
+                            observed_at_unix: Some(1),
+                            detail: "the accepted request executed".to_string(),
+                            delivery_message_id: Some("delivery-7".to_string()),
+                        },
+                    },
+                )
+                .with_submit(vec![SubmitOutcome::Accepted {
+                    transaction_hash: Some("tx".to_string()),
+                    pending_transaction_id: Some("7".to_string()),
+                }]);
+                provider.probe.borrow_mut().push(RequestPresence::Absent);
+                let requirements = FundingRequirements::new([(SHELL, 350 * unit)]);
+                let funded = ensure_hot_funded(
+                    &HotFundingContext {
+                        binding: &binding,
+                        requirements: &requirements,
+                        operation: "note deploy",
+                        creator_pubkey: "creator-pubkey",
+                        data_dir: dir.path(),
+                        bounds: patient_bounds(),
+                    },
+                    &chain,
+                    &provider,
+                )
+                .await
+                .expect("final top-up satisfies both requirements");
+                assert!(requirements.met_by(&funded.observed));
+                assert_eq!(
+                    provider.submits.get(),
+                    usize::from(provider_kind.creates_vault_request())
+                );
+                assert!(chain.reads.get() >= 6);
+                if let Some(status) = status {
+                    let shared = status.shared();
+                    let guard = shared.lock().expect("display");
+                    let expected = if provider_kind.creates_vault_request() {
+                        AWAITING_CONFIRMATION
+                    } else {
+                        AWAITING_MANUAL_TOP_UP
+                    };
+                    assert_eq!(guard.label, expected);
+                }
+            });
+        return;
+    }
+
+    let test_name = format!(
+        "{}::partial_top_ups_report_the_last_increase_and_remaining_need_2280",
+        module_path!().split_once("::").expect("crate module").1
+    );
+    for provider in ["ackinacki-wallet", "gosh-ai", "manual"] {
+        for display in ["display", "no-display"] {
+            let case = format!("{provider}:{display}");
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", &test_name, "--nocapture"])
+                .env(FIXTURE, &case)
+                .output()
+                .expect("run the real wait in a child");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{case}: {stdout}\n{stderr}");
+            assert!(
+                stdout.contains("running 1 test"),
+                "{case}: fixture was not run: {stdout}"
+            );
+            let notices: Vec<_> = stderr
+                .lines()
+                .filter(|line| line.starts_with("Received "))
+                .collect();
+            let native = vault_to_hot_native_value();
+            assert_eq!(notices, [
+                format!("Received 5 SHELL; insufficient funds. Send another {native} raw native vmshell and 335 SHELL to the Hot."),
+                format!("Received 5 SHELL; insufficient funds. Send another {native} raw native vmshell and 333 SHELL to the Hot."),
+            ], "{case}: unchanged, decreased and sufficient readings must produce no notice");
+            assert!(
+                !stdout.contains("Received "),
+                "operator output belongs on stderr"
+            );
+        }
+    }
+}
+
+#[test]
+fn partial_top_up_notice_keeps_native_and_ecc_units_separate_2280() {
+    let unit = dexdo_core::params::SHELL_UNIT;
+    let required = FundingRequirements {
+        required_native: 100,
+        required: BTreeMap::from([(SHELL, 20 * unit), (7, 50)]),
+    };
+    let previous = HotBalances::new(10, [(SHELL, 10 * unit), (7, 5)]);
+    let observed = HotBalances::new(15, [(SHELL, 12 * unit), (7, 7)]);
+    assert_eq!(partial_funding_notice(&required, &previous, &observed).as_deref(), Some(
+        "Received 5 raw native vmshell and 2 SHELL and 2 raw ECC[7]; insufficient funds. Send another 85 raw native vmshell and 8 SHELL and 43 raw ECC[7] to the Hot."
+    ));
+    let native_only = HotBalances::new(15, previous.balances.clone());
+    assert!(partial_funding_notice(&required, &previous, &native_only)
+        .expect("native growth is also reported")
+        .starts_with("Received 5 raw native vmshell;"));
+    let met = HotBalances::new(required.required_native, required.required.clone());
+    assert_eq!(partial_funding_notice(&required, &previous, &met), None);
+}
+
+#[test]
+fn partial_top_up_during_vault_reconciliation_is_reported_2280() {
+    const FIXTURE: &str = "DEXDO_TEST_FUNDING_REFRESH_2280";
+    if std::env::var_os(FIXTURE).is_some() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                let dir = temp();
+                let binding = binding(WalletProvider::AckinackiWallet);
+                let unit = dexdo_core::params::SHELL_UNIT;
+                let requirements = FundingRequirements::new([(SHELL, 350 * unit)]);
+                let context = HotFundingContext {
+                    binding: &binding,
+                    requirements: &requirements,
+                    operation: "note deploy",
+                    creator_pubkey: "creator-pubkey",
+                    data_dir: dir.path(),
+                    bounds: tight_bounds(),
+                };
+                let submitted = FakeProvider::ackinacki(RequestPresence::Absent).with_submit(vec![
+                    SubmitOutcome::Accepted {
+                        transaction_hash: Some("tx".to_string()),
+                        pending_transaction_id: Some("7".to_string()),
+                    },
+                ]);
+                ensure_hot_funded(&context, &FakeChain::always(10 * unit), &submitted)
+                    .await
+                    .expect_err("first run records a pending request and times out");
+                assert_eq!(submitted.submits.get(), 1);
+                assert_eq!(
+                    record(dir.path()).expect("recorded request").state,
+                    FundingState::Submitted
+                );
+
+                let chain = FakeChain::then_always(vec![10 * unit], 15 * unit);
+                let executed = FakeProvider::ackinacki(RequestPresence::Executed {
+                    evidence: FundingEvidence {
+                        queue_transaction_id: Some(7),
+                        verdict: "executed".to_string(),
+                        source: "finalized TransactionSent".to_string(),
+                        observed_at_unix: Some(1),
+                        detail: "the recorded request executed".to_string(),
+                        delivery_message_id: Some("delivery-7".to_string()),
+                    },
+                });
+                ensure_hot_funded(&context, &chain, &executed)
+                    .await
+                    .expect_err("the refreshed Hot remains short");
+                assert_eq!(
+                    executed.submits.get(),
+                    0,
+                    "reconciliation must not submit another request"
+                );
+                assert_eq!(
+                    chain.reads.get(),
+                    2,
+                    "outer read followed by post-receipt refresh"
+                );
+            });
+        return;
+    }
+
+    let test_name = format!(
+        "{}::partial_top_up_during_vault_reconciliation_is_reported_2280",
+        module_path!().split_once("::").expect("crate module").1
+    );
+    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", &test_name, "--nocapture"])
+        .env(FIXTURE, "1")
+        .output()
+        .expect("run the reconciliation fixture");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("running 1 test"),
+        "fixture was not run: {stdout}"
+    );
+    let notices: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.starts_with("Received "))
+        .collect();
+    assert_eq!(
+        notices,
+        ["Received 5 SHELL; insufficient funds. Send another 335 SHELL to the Hot."],
+        "{stderr}"
+    );
+    assert!(
+        !stdout.contains("Received "),
+        "operator output belongs on stderr"
+    );
+}
+
+proptest::proptest! {
+    #[test]
+    fn partial_top_up_notice_requires_growth_and_reports_exact_deltas_2280(
+        before in proptest::num::u64::ANY,
+        after in proptest::num::u64::ANY,
+    ) {
+        let required = FundingRequirements {
+            required_native: 0,
+            required: BTreeMap::from([(7, u128::from(u64::MAX) + 1)]),
+        };
+        let previous = HotBalances::new(0, [(7, u128::from(before))]);
+        let observed = HotBalances::new(0, [(7, u128::from(after))]);
+        let notice = partial_funding_notice(&required, &previous, &observed);
+        if after > before {
+            let expected = format!(
+                "Received {} raw ECC[7]; insufficient funds. Send another {} raw ECC[7] to the Hot.",
+                after - before, required.required[&7] - u128::from(after),
+            );
+            proptest::prop_assert_eq!(notice, Some(expected));
+        } else {
+            proptest::prop_assert_eq!(notice, None);
+        }
+    }
+}

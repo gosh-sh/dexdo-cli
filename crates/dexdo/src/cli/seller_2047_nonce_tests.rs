@@ -126,7 +126,7 @@ async fn issue_2047_nonce_read_failure_preserves_cursor_and_spends_nothing() {
         }
         .fuse();
         tokio::pin!(shutdown);
-        let error = tokio::time::timeout(
+        tokio::time::timeout(
             std::time::Duration::from_secs(30),
             run_seller_pool(
                 &pool.seller,
@@ -140,11 +140,7 @@ async fn issue_2047_nonce_read_failure_preserves_cursor_and_spends_nothing() {
         )
         .await
         .unwrap()
-        .expect_err("a history read failure must remain an error");
-        assert!(
-            format!("{error:#}").contains("nonce history read failure"),
-            "{error:#}"
-        );
+        .expect("shutdown stops the retained history-read recovery without spending");
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         let after = dexdo::seller::read_seller_fill_lineage(
             &pool.deal.watch.cursor_path,

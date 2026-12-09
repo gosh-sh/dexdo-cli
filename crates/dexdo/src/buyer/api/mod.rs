@@ -2971,12 +2971,13 @@ impl SessionSettle {
         self.check_open_for_serving(&read).await
     }
 
-    /// Close local serving unless this chain read of the deal proves it open.
+    /// Close local serving only when a successful chain read proves the deal is not open.
 
     /// A decrypted handover and a reachable gateway are not enough: showed that a stale handover can let the
     /// local endpoint serve a response while the TokenContract remains funded-but-never-opened and unaccounted.
     /// The buyer's background deal observer feeds every read it makes here; the request path reads no chain
     /// state and refuses through [`Self::closed_rejection`] once this has closed serving.
+    /// A failed read supplies no new facts: keep serving while the observer retries.
     pub async fn check_open_for_serving(
         &self,
         read: &Result<Option<dexdo_core::DealChainState>, dexdo_core::ChainError>,
@@ -3000,20 +3001,12 @@ impl SessionSettle {
                     reason,
                 ));
             }
-            Err(dexdo_core::ChainError::Transport(error)) => {
+            Err(error) => {
                 let reason = format!(
                     "deal state temporarily unreadable before serving user response: {error}"
                 );
                 return Err(ConsumerError::new(
                     ConsumerErrorCode::DealStateUnavailable,
-                    reason,
-                ));
-            }
-            Err(e) => {
-                let reason = format!("deal state unreadable before serving user response: {e}");
-                self.fail_closed_before_serving(&reason).await;
-                return Err(ConsumerError::new(
-                    ConsumerErrorCode::DealUnavailable,
                     reason,
                 ));
             }
@@ -4080,6 +4073,7 @@ mod fixture_seller;
 mod tests {
     mod consumer_errors_1450;
     mod quota_review_2133;
+    mod reference_spotcheck_2183;
     mod usage_history;
     mod usage_snapshot_2237;
     use super::*;
@@ -4090,7 +4084,10 @@ mod tests {
     mod keep_open_2148;
     mod pass_through_2176;
     mod provider_failure_2144;
+    mod proxy_status_2303;
+    mod proxy_status_2303_review;
     mod read_recovery_2129;
+    mod read_recovery_2288;
     mod request_body_2173;
     mod request_path_2187;
     mod retry_after_2231;
@@ -6326,6 +6323,7 @@ mod tests {
         /// them through the per-process chain request ceiling.
         deal_state_reads: std::sync::atomic::AtomicUsize,
         transient_deal_state: std::sync::atomic::AtomicBool,
+        deal_state_errors: StdMutex<std::collections::VecDeque<dexdo_core::ChainError>>,
         settle_calls: std::sync::atomic::AtomicUsize,
         settle_bookings: std::sync::atomic::AtomicUsize,
         dispute_calls: std::sync::atomic::AtomicUsize,
@@ -6363,6 +6361,7 @@ mod tests {
                 block_snapshot_reads: std::sync::atomic::AtomicBool::new(false),
                 deal_state_reads: std::sync::atomic::AtomicUsize::new(0),
                 transient_deal_state: std::sync::atomic::AtomicBool::new(false),
+                deal_state_errors: StdMutex::new(std::collections::VecDeque::new()),
                 settle_calls: std::sync::atomic::AtomicUsize::new(0),
                 settle_bookings: std::sync::atomic::AtomicUsize::new(0),
                 dispute_calls: std::sync::atomic::AtomicUsize::new(0),
@@ -6682,6 +6681,9 @@ mod tests {
         ) -> Result<Option<dexdo_core::DealChainState>, dexdo_core::ChainError> {
             assert_eq!(token_contract, &self.token_contract);
             self.deal_state_reads.fetch_add(1, Ordering::SeqCst);
+            if let Some(error) = self.deal_state_errors.lock().unwrap().pop_front() {
+                return Err(error);
+            }
             if self.transient_deal_state.load(Ordering::SeqCst) {
                 return Err(dexdo_core::ChainError::Transport("read timed out".into()));
             }
@@ -7101,13 +7103,14 @@ mod tests {
     async fn weekly_route_harness_gated_with_policy(
         scenario: WeeklyRouteScenario,
     ) -> WeeklyRouteHarness {
-        weekly_route_harness_with_seller_shape(scenario, None, None).await
+        weekly_route_harness_with_seller_shape(scenario, None, None, false).await
     }
 
     async fn weekly_route_harness_with_seller_shape(
         scenario: WeeklyRouteScenario,
         seller_shape: Option<dexdo_core::DealSubscription>,
         advertised_gateway: Option<SocketAddr>,
+        renewal_enabled: bool,
     ) -> WeeklyRouteHarness {
         let WeeklyRouteScenario {
             claimed,
@@ -7208,6 +7211,7 @@ mod tests {
         };
         let mut state = ApiState::single_deal(buyer.clone(), "dexdo-mock".to_string(), deal)
             .with_mock_model(mock_model);
+        state.renewal_enabled = renewal_enabled;
         let deals = state.deals.clone();
         // the harness reads the delivery records off the production channel, so what a test
         // asserts is what an operator's JSONL surface would have received.
@@ -7472,6 +7476,7 @@ mod tests {
             },
             Some(weekly_subscription(unix_now_secs(), 0, 0)),
             None,
+            false,
         )
         .await;
         assert_eq!(harness.remaining().await, 12);
@@ -8732,6 +8737,7 @@ mod tests {
                 frame_model: "dexdo-mock".to_string(),
                 api_key_env: api_key_env.to_string(),
                 identity_aliases: Vec::new(),
+                ..Default::default()
             }),
             failure_policy: BuyerApiFailurePolicy {
                 verification_bail: VerificationBailAction::Dispute,
@@ -8857,6 +8863,10 @@ mod tests {
                 model: "dexdo-mock".to_string(),
                 frame_model: "dexdo-mock".to_string(),
                 api_key_env: api_key_env.to_string(),
+                first_output_timeout: std::time::Duration::from_secs(
+                    dexdo_core::params::SELLER_PROVIDER_FIRST_OUTPUT_TIMEOUT_SECS.get(),
+                ),
+                response_timeout: dexdo_core::params::UPSTREAM_UNSTREAMED_RESPONSE_TIMEOUT,
             }),
             failure_policy: BuyerApiFailurePolicy {
                 verification_bail: VerificationBailAction::Dispute,
@@ -10403,6 +10413,7 @@ mod tests {
             frame_model: "dexdo-mock".to_string(),
             api_key_env: UPSTREAM_KEY.to_string(),
             identity_aliases: Vec::new(),
+            ..Default::default()
         });
         let harness = weekly_route_harness_gated(
             WEEK_QUOTA - GRANT as u128,

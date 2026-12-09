@@ -1,0 +1,124 @@
+---
+# The market: the one step in this role that can SPEND SHELL.
+#
+# It is off by default and takes two independent guards to fire:
+#
+#   seller_gateway_allow_bringup=true   an explicit decision, per run
+#   fewer offers than offer_count       market.json, market-2.json ... are
+#                                       counted, so there is something to add
+#
+# So a bare `ansible-playbook seller.yml` cannot provision, and a run with the
+# flag cannot provision an offer twice. `server.sh provision` carries the same
+# check itself -- it counts the same files and creates only the missing offers
+# -- and this is the second lock on the same door, because the thing behind it
+# deploys and funds a TokenContract whose address is deterministic from
+# (sellerPubkey, nonce): a re-run under a nonce that is already in use reuses
+# that contract, and the seller then refuses to start on a terms mismatch. We
+# have had that exact
+# failure: "initial market manifest terms (40,450) do not match
+# TokenContract.getDeal (40,4)".
+#
+# `server.sh notes` is deliberately NOT called. Minting needs the funding
+# wallet's spending key on the box, and there is no reason to put it on a
+# rented machine: mint the note where the wallet lives and carry only the
+# pool. The pool is therefore a precondition here, not something this role
+# creates.
+
+# Read-only: chain version, generation pins, market freshness. Safe on every
+# run, and it is the check that explains a later failure before it happens.
+- name: Check the chain and the contract pins
+  ansible.builtin.command:
+    cmd: ./server.sh doctor
+    chdir: "{{ seller_gateway_dir }}"
+  register: _sg_doctor
+  changed_when: false
+  failed_when: false
+
+- name: Report a failing doctor
+  ansible.builtin.debug:
+    msg:
+      - "doctor failed -- the seller will not come up until this is fixed"
+      - "{{ _sg_doctor.stdout_lines[-3:] | default([]) }}"
+  when: _sg_doctor.rc != 0
+
+- name: Look for the note pool
+  ansible.builtin.stat:
+    path: "{{ seller_gateway_dir }}/state/pn_pool.json"
+  register: _sg_pool
+
+# One manifest per offer: market.json is the first, market-2.json ... the rest.
+- name: Count the provisioned offers
+  become: yes
+  ansible.builtin.find:
+    paths: "{{ seller_gateway_dir }}/state"
+    patterns:
+      - market.json
+      - market-*.json
+  register: _sg_offers
+
+- name: Say what the market step needs
+  ansible.builtin.debug:
+    msg: >-
+      no state/pn_pool.json -- mint a note where the funding wallet lives and
+      copy the pool here. It holds owner_secret_key_hex, so it is a deliberate
+      transfer, not something this role does.
+  when:
+    - seller_gateway_allow_bringup | bool
+    - _sg_offers.matched | int < seller_gateway_offer_count | int
+    - not _sg_pool.stat.exists
+
+# This is the line that spends. Everything above decides whether it runs.
+- name: Provision the missing offers
+  ansible.builtin.command:
+    cmd: ./server.sh provision
+    chdir: "{{ seller_gateway_dir }}"
+  register: _sg_provision
+  when:
+    - seller_gateway_allow_bringup | bool
+    - _sg_offers.matched | int < seller_gateway_offer_count | int
+    - _sg_pool.stat.exists
+    - _sg_doctor.rc == 0
+  changed_when: true
+
+- name: Report the market
+  ansible.builtin.debug:
+    msg: "{{ _sg_provision.stdout_lines[-6:] | default([]) }}"
+  when: _sg_provision.changed | default(false)
+
+# The start logic downstream reads _sg_market, and it was read before this file
+# ran. Re-read it so a market provisioned a moment ago is seen.
+#
+# WITHOUT a `when:`, deliberately. A skipped task still registers its variable --
+# as {"changed": false, "skipped": true}, with no `stat` key -- so a conditional
+# re-read here CLOBBERS the real stat from config.yml on every run that does not
+# provision, which is every ordinary run. service.yml then died on
+# `_sg_market.stat.exists` with "object of type 'dict' has no attribute 'stat'".
+# A stat is read-only and cheap; running it always is the fix, not a workaround.
+- name: Re-read whether a market exists
+  ansible.builtin.stat:
+    path: "{{ seller_gateway_dir }}/state/market.json"
+  register: _sg_market
+  changed_when: false
+
+# The supervisord program config carries autostart={{ market exists }}, and it
+# was rendered before the market did. Render it again so a reboot brings the
+# seller back instead of leaving a program that never starts.
+- name: Re-render the supervisord program config now that a market exists
+  become: yes
+  ansible.builtin.template:
+    src: supervisor-program.conf.j2
+    dest: >-
+      {{ _sg_confdir }}/{{ seller_gateway_supervisor_program }}.{{
+        'ini' if _sg_confdir == '/etc/supervisord.d' else 'conf' }}
+    mode: "0644"
+  when:
+    - _sg_provision.changed | default(false)
+    - _sg_manager == 'supervisord'
+  register: _sg_supconf_after
+
+- name: Apply the supervisord change
+  become: yes
+  ansible.builtin.command:
+    cmd: supervisorctl update {{ seller_gateway_supervisor_program }}
+  when: _sg_supconf_after.changed | default(false)
+  changed_when: true

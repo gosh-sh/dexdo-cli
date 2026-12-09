@@ -236,6 +236,7 @@ async fn issue_2275_gateway_returns_502_and_recovers(close_ready_channel: bool) 
         },
         None,
         Some(listener.local_addr().unwrap()),
+        false,
     )
     .await;
     let deal = harness.deals.current().await.unwrap();

@@ -109,6 +109,26 @@ pub(crate) fn seller_claim_failed(
     }
 }
 
+/// Count each failed external operation, including errors without a contract-call receipt.
+pub fn seller_external_call_failed(
+    tc: &str,
+    operation: &'static str,
+    error: &dyn std::fmt::Display,
+) {
+    tracing::warn!(token_contract = %dexdo_core::address::display_self_dapp(tc), operation, %error,
+        "seller external call failed; retrying");
+    if let Some(metrics) = METRICS.get() {
+        let model = lock(&metrics.observations)
+            .deal_models
+            .get(&account_key(tc))
+            .cloned()
+            .or_else(|| SELLER_MODEL.get().cloned());
+        let mut attributes = model.as_deref().map(attrs).unwrap_or_default();
+        attributes.push(KeyValue::new("operation", operation));
+        metrics.external_call_errors.add(1, &attributes);
+    }
+}
+
 pub(crate) fn grpc_status_name(code: tonic::Code) -> &'static str {
     match code {
         tonic::Code::Ok => "OK",
@@ -528,7 +548,6 @@ struct Offer {
     known: bool,
     live: bool,
     recovering: Option<f64>,
-    isolated: bool,
     /// Set by `terminal`: an authoritative end state, exempt from the freshness window.
     settled: bool,
 }
@@ -565,23 +584,7 @@ impl Observations {
         );
         result
     }
-    fn offer_values(&mut self, time: f64) -> Vec<&Offer> {
-        let removed: Vec<_> = self
-            .offers
-            .iter()
-            .filter(|(_, offer)| {
-                offer.isolated
-                    && !(offer.live && time < offer.deadline as f64)
-                    && time - offer.observed > SELLER_METRICS_FRESHNESS.as_secs_f64()
-            })
-            .map(|(tc, _)| tc.clone())
-            .collect();
-        for tc in removed {
-            if let Some(mut offer) = self.offers.remove(&tc) {
-                offer.known = false;
-                self.summaries.insert(offer.model.clone(), offer);
-            }
-        }
+    fn offer_values(&self, _time: f64) -> Vec<&Offer> {
         let mut result: Vec<_> = self.offers.values().collect();
         result.extend(
             self.summaries
@@ -594,6 +597,7 @@ impl Observations {
 }
 struct Metrics {
     claim_errors: Counter<u64>,
+    external_call_errors: Counter<u64>,
     checks: Counter<u64>,
     check_duration: Histogram<f64>,
     events: Counter<u64>,
@@ -734,7 +738,6 @@ impl Metrics {
             ("dexdo.seller.offer.remaining_ticks", 1),
             ("dexdo.seller.offer.unknown", 2),
             ("dexdo.seller.offer.recovery_age", 3),
-            ("dexdo.seller.offer.isolated", 4),
             ("dexdo.seller.offer.listed", 5),
         ] {
             let state = state.clone();
@@ -742,7 +745,7 @@ impl Metrics {
                 .f64_observable_gauge(name)
                 .with_unit(if kind == 3 { "s" } else { "1" })
                 .with_callback(move |o| {
-                    let mut state = lock(&state);
+                    let state = lock(&state);
                     let time = now();
                     let offers = state.offer_values(time);
                     let mut aggregate: HashMap<&str, f64> = HashMap::new();
@@ -763,7 +766,7 @@ impl Metrics {
                             2 => u8::from(!offer.known || !fresh) as f64,
                             3 => offer.recovering.map(|v| time - v).unwrap_or_default(),
                             5 => u8::from(offer.known && fresh && offer.listed) as f64,
-                            _ => u8::from(offer.isolated) as f64,
+                            _ => 0.,
                         };
                         let total = aggregate.entry(&offer.model).or_default();
                         if kind == 3 || kind == 5 {
@@ -845,6 +848,9 @@ impl Metrics {
             .build();
         Self {
             claim_errors: meter.u64_counter("dexdo.seller.claim.errors").build(),
+            external_call_errors: meter
+                .u64_counter("dexdo.seller.external.call.errors")
+                .build(),
             checks: meter.u64_counter("dexdo.seller.health.checks").build(),
             check_duration: meter
                 .f64_histogram("dexdo.seller.health.duration")
@@ -896,7 +902,6 @@ pub fn register(tc: &str, model: &str) {
                 known: false,
                 live: false,
                 recovering: None,
-                isolated: false,
                 settled: false,
             });
         // A restored, already-running deal may not execute readiness before it starts serving.
@@ -1134,7 +1139,6 @@ pub fn confirmed_offer_absent(tc: &str, model: &str) {
                 known: true,
                 live: false,
                 recovering: None,
-                isolated: false,
                 settled: true,
             },
         );
@@ -1219,7 +1223,6 @@ pub fn offer(tc: &str, model: &str, deadline: u64, ticks: u128, live: bool, list
                 known: true,
                 live,
                 recovering: old.and_then(|v| v.recovering).filter(|_| !live),
-                isolated: false,
                 settled: false,
             },
         );
@@ -1243,9 +1246,6 @@ pub fn event(tc: &str, model: &str, outcome: &'static str) {
                 o.known = false;
                 o.recovering.get_or_insert(now());
             }
-            if outcome == "isolated" {
-                o.isolated = true;
-            }
         }
     }
 }
@@ -1260,7 +1260,6 @@ pub fn terminal(tc: &str) {
             offer.listed = false;
             offer.observed = now();
             offer.recovering = None;
-            offer.isolated = false;
             offer.settled = true;
             // With no watched deal left for the model, its last health results are final too.
             let watched = state.health.values().any(|h| h.model == offer.model);
@@ -1281,9 +1280,6 @@ pub fn forget(tc: &str) {
     if let Some(m) = METRICS.get() {
         let mut state = lock(&m.observations);
         state.health.retain(|(key, _), _| key != tc);
-        if let Some(offer) = state.offers.get_mut(tc) {
-            offer.isolated = true;
-        }
     }
 }
 
@@ -1531,24 +1527,23 @@ mod tests {
         );
     }
     #[test]
-    fn retired_deal_does_not_poison_fresh_successor_and_orphan_remains_unknown() {
+    fn stale_supervised_offer_is_not_retired_by_age() {
         let mut state = Observations::default();
         let time = now();
-        let old = Offer {
-            model: "model".into(),
-            observed: time - SELLER_METRICS_FRESHNESS.as_secs_f64() - 1.,
-            deadline: 0,
-            ticks: 0,
-            listed: false,
-            known: true,
-            live: false,
-            recovering: None,
-            isolated: true,
-            settled: false,
-        };
-        state.offers.insert("old".into(), old);
-        assert!(!state.offer_values(time)[0].known);
-        assert!(state.offers.is_empty());
+        state.offers.insert(
+            "old".into(),
+            Offer {
+                model: "model".into(),
+                observed: time - SELLER_METRICS_FRESHNESS.as_secs_f64() - 1.,
+                deadline: 0,
+                ticks: 0,
+                listed: false,
+                known: false,
+                live: false,
+                recovering: Some(time - 10.),
+                settled: false,
+            },
+        );
         state.offers.insert(
             "new".into(),
             Offer {
@@ -1560,14 +1555,12 @@ mod tests {
                 known: true,
                 live: true,
                 recovering: None,
-                isolated: false,
                 settled: false,
             },
         );
-        let values = state.offer_values(time);
-        assert_eq!(values.len(), 1);
-        assert!(values[0].known);
-        assert_eq!(values[0].ticks, 98);
+        assert_eq!(state.offer_values(time).len(), 2);
+        assert!(state.offers.contains_key("old"));
+        assert!(state.summaries.is_empty());
     }
     #[test]
     fn disabled_exporter_ignores_collector_configuration() {
@@ -2069,12 +2062,77 @@ mod tests {
         .unwrap()
         .unwrap();
         let session = Session::start(Some(cfg)).unwrap().unwrap();
+        const RECOVERY: &str = "telemetry-stale-recovery";
+        register("stale-a", RECOVERY);
+        register("fresh-b", RECOVERY);
+        observe_offer("fresh-b", u64::MAX, 98, true, true);
+        offer_event("stale-a", "recovering");
+        {
+            let mut state = lock(&METRICS.get().unwrap().observations);
+            let a = state.offers.get_mut("stale-a").unwrap();
+            a.observed -= SELLER_METRICS_FRESHNESS.as_secs_f64() + 1.;
+            a.recovering = Some(now() - 10.);
+        }
+        let recovery = collect(&session.provider, &mut received).await;
+        assert_eq!(
+            points_for(&recovery, "dexdo.seller.offer.unknown", RECOVERY)[0].1,
+            1.
+        );
+        for name in [
+            "dexdo.seller.offer.executable",
+            "dexdo.seller.offer.remaining_ticks",
+        ] {
+            assert!(points_for(&recovery, name, RECOVERY)[0].1.is_nan());
+        }
+        assert!(points_for(&recovery, "dexdo.seller.offer.recovery_age", RECOVERY)[0].1 >= 10.);
+        // No re-register: the still-supervised identity must accept authoritative updates.
+        observe_offer("stale-a", u64::MAX, 2, true, true);
+        let recovered = collect(&session.provider, &mut received).await;
+        assert_eq!(
+            points_for(&recovered, "dexdo.seller.offer.unknown", RECOVERY)[0].1,
+            0.
+        );
+        assert_eq!(
+            points_for(&recovered, "dexdo.seller.offer.remaining_ticks", RECOVERY)[0].1,
+            100.
+        );
+        terminal("stale-a");
+        let retired = collect(&session.provider, &mut received).await;
+        assert_eq!(
+            points_for(&retired, "dexdo.seller.offer.remaining_ticks", RECOVERY)[0].1,
+            98.
+        );
+        terminal("fresh-b");
+        crate::seller::liveness::exercise_pending_and_successor_metrics().await;
+        let liveness_errors = collect(&session.provider, &mut received).await;
+        for operation in ["pending_offer_read", "successor_deadline"] {
+            assert_eq!(
+                sum_f64_for(
+                    &liveness_errors,
+                    "dexdo.seller.external.call.errors",
+                    "telemetry-pending-successor-2299",
+                    "operation",
+                    operation
+                ),
+                2.
+            );
+        }
         let claim_tc = "test-2266";
         let claim_model = "telemetry-claim-retry";
         register(claim_tc, claim_model);
         crate::seller::advance::exercise_claim_retry_metrics(claim_tc).await;
         crate::seller::gateway::exercise_billing_metrics().await;
         let billing = collect(&session.provider, &mut received).await;
+        assert_eq!(
+            sum_f64_for(
+                &billing,
+                "dexdo.seller.external.call.errors",
+                claim_model,
+                "operation",
+                "claim"
+            ),
+            2.0
+        );
         for error_type in ["transport", "unconfirmed"] {
             assert_eq!(
                 sum_f64_for(

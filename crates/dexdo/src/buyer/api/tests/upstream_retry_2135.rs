@@ -75,6 +75,10 @@ async fn provider(
             model: "dexdo-mock".into(),
             frame_model: "dexdo-mock".into(),
             api_key_env: env,
+            first_output_timeout: std::time::Duration::from_secs(
+                dexdo_core::params::SELLER_PROVIDER_FIRST_OUTPUT_TIMEOUT_SECS.get(),
+            ),
+            response_timeout: dexdo_core::params::UPSTREAM_UNSTREAMED_RESPONSE_TIMEOUT,
         })
     } else {
         crate::seller::UpstreamConfig::OpenAi(crate::seller::OpenAiConfig {

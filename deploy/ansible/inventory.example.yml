@@ -1,0 +1,55 @@
+---
+# Copy to inventory.yml and fill in your own machines.
+#
+# One group matters: `gateway`, the machines carrying a seller gateway. The
+# model is deployed separately, so nothing here knows
+# about it. Usually it is the SAME machine: the gateway reaches the model over
+# 127.0.0.1, so the provider key never leaves the box.
+#
+# A host in `gateway` is configured by roles/seller_gateway, which reads the
+# rest of its settings from host_vars/<name>.yml - see
+# host_vars/infer-1.yml.example. Only what identifies the MACHINE belongs
+# here; what describes the deployment belongs there.
+
+all:
+  vars:
+    ansible_python_interpreter: /usr/bin/python3
+
+  children:
+    gateway:
+      hosts:
+        infer-1:
+          ansible_host: example.invalid
+          ansible_port: 22
+          ansible_user: deploy
+
+          # Whether this host GETS supervisord if it has none. A property of
+          # the machine, which is why it lives here and not in the role.
+          #
+          #   true   install it when absent.
+          #   false  leave the host alone. roles/seller_gateway then finds no
+          #          supervisorctl and falls through to systemd, or to
+          #          server.sh's own setsid+nohup if there is no systemd.
+          #
+          # It matters more than it looks: the supervisor role runs BEFORE
+          # seller_gateway, so `true` on a systemd host installs supervisord
+          # first and the systemd branch is then never chosen. Set it to
+          # false on any host where systemd should own the seller.
+          supervisor_install: true
+
+        # A SECOND test gateway on the SAME box: another network next to the first.
+        # Ansible applies a role once per host, so another gateway is another
+        # host name pointing at the same machine. Everything that keeps the
+        # two apart - directory, port, supervisor program, note, state - is in
+        # host_vars/infer-1-test.yml, which you create for that alias.
+        infer-1-test:
+          ansible_host: example.invalid
+          ansible_port: 22
+          ansible_user: deploy
+
+    # Gateway aliases whose machine is already prepared under its primary
+    # name. The preparation play skips this group so apt does not run twice
+    # on one box.
+    gateway_extra:
+      hosts:
+        infer-1-test: {}

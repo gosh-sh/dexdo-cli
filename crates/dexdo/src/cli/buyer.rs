@@ -18822,6 +18822,7 @@ mod tests {
         monitor_state_enabled: std::sync::atomic::AtomicBool,
         monitor_deal_state: std::sync::Mutex<Option<dexdo_core::DealChainState>>,
         monitor_deal_state_calls: std::sync::atomic::AtomicUsize,
+        monitor_deal_state_failures: std::sync::atomic::AtomicUsize,
         cleanup_failures_remaining: std::sync::atomic::AtomicUsize,
         cleanup_ambiguous_remaining: std::sync::atomic::AtomicUsize,
         reclaim_failures_remaining: std::sync::atomic::AtomicUsize,
@@ -19254,6 +19255,9 @@ mod tests {
             {
                 self.monitor_deal_state_calls
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if Self::consume_failure(&self.monitor_deal_state_failures) {
+                    return Err(dexdo_core::ChainError::Chain(String::new()));
+                }
                 if token_contract == "tc-fresh" {
                     return Ok(Some(dexdo_core::DealChainState {
                         funded: true,
@@ -19686,6 +19690,61 @@ mod tests {
         })
         .await
         .unwrap_or_else(|_| panic!("timed out waiting for {label}={expected}"));
+    }
+
+    #[tokio::test]
+    async fn issue_2288_claim_observer_keeps_retrying_after_read_failures() {
+        use dexdo::buyer::api::{
+            ApiDeal, BuyerApiFailurePolicy, ContentGate, Route, RouteManager,
+            SessionLifetimePolicy, SessionSettle,
+        };
+        use std::sync::{atomic::Ordering, Arc};
+
+        let chain = Arc::new(RecordingRecoveryChain::with_monitor_deal_state(deal_state(
+            true, true, false, true,
+        )));
+        let failures = dexdo_core::params::TRANSIENT_READ_ATTEMPTS + 1;
+        chain
+            .monitor_deal_state_failures
+            .store(failures, Ordering::SeqCst);
+        let session = Arc::new(SessionSettle::new_with_failure_policy_and_lifetime(
+            chain.clone(),
+            "tc-2288".into(),
+            Arc::new(dexdo_core::LocalNote::generate()),
+            BuyerApiFailurePolicy::default(),
+            SessionLifetimePolicy::Preserve,
+        ));
+        let routes = Arc::new(RouteManager::new(ApiDeal::new(
+            Route {
+                token_contract: "tc-2288".into(),
+                handover: dexdo_core::Handover {
+                    endpoint: "https://127.0.0.1:1".into(),
+                    tls_fingerprint: "00".repeat(32),
+                },
+                max_tokens: dexdo_core::TICK_SIZE as u64,
+            },
+            session.clone(),
+            Arc::new(ContentGate::skip()),
+        )));
+        let (observer, mut observations) =
+            super::spawn_buyer_claim_observer(chain.clone(), Arc::downgrade(&routes), None);
+        let recovered =
+            tokio::time::timeout(std::time::Duration::from_secs(3), observations.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        observer.abort();
+        let _ = observer.await;
+
+        assert_eq!(recovered.token_contract, "tc-2288");
+        assert!(chain.monitor_deal_state_calls.load(Ordering::SeqCst) > failures);
+        assert!(!session.is_closed());
+        assert!(!session.is_settled());
+        assert_eq!(chain.stop_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(chain.reclaim_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(chain.cleanup_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(chain.dispute_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(chain.place_next_calls.load(Ordering::SeqCst), 0);
     }
 
     #[derive(Clone, Copy)]

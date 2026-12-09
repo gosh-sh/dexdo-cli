@@ -1,4 +1,4 @@
-use super::exhausted_transient_read;
+use crate::seller::recoverable_seller_read;
 use dexdo_core::{ChainError, CHAIN_READ_EXHAUSTED_MESSAGE_PREFIX};
 
 #[tokio::test(start_paused = true)]
@@ -16,9 +16,9 @@ async fn producer_exhaustion_context_arms_seller_classifier() {
         "the producer must identify its exhausted-read result with the shared classification"
     );
     assert!(
-        exhausted_transient_read(&ChainError::Chain(format!(
+        recoverable_seller_read(&anyhow::Error::new(ChainError::Chain(format!(
             "coherent snapshot failed: {produced}"
-        ))),
+        )))),
         "the seller classifier must recognize the producer's exhausted-read result"
     );
 }

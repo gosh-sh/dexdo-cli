@@ -2,18 +2,25 @@ use super::*;
 use proptest::prelude::*;
 
 #[tokio::test]
-async fn transient_read_2129_does_not_make_missing_or_invalid_facts_retryable() {
-    for invalid in [false, true] {
+async fn transient_read_2129_distinguishes_missing_account_from_read_failure() {
+    for read_failed in [false, true] {
         let chain = Arc::new(RecordingSettleChain::default());
-        chain.fail_deal_state.store(invalid, Ordering::SeqCst);
+        chain.fail_deal_state.store(read_failed, Ordering::SeqCst);
         let session = SessionSettle::new(
             chain.clone(),
             "tc-2129-invalid".into(),
             Arc::new(dexdo_core::LocalNote::generate()),
         );
         let error = session.ensure_open_for_serving().await.unwrap_err();
-        assert_eq!(error.code, ConsumerErrorCode::DealUnavailable);
-        assert!(session.is_closed());
+        assert_eq!(
+            error.code,
+            if read_failed {
+                ConsumerErrorCode::DealStateUnavailable
+            } else {
+                ConsumerErrorCode::DealUnavailable
+            }
+        );
+        assert_eq!(session.is_closed(), !read_failed);
         assert_eq!(chain.stop_calls.load(Ordering::SeqCst), 0);
         session.disable_drop_backup();
     }

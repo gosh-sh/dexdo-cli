@@ -5,6 +5,8 @@ Sellers offer large-language-model inference for sale; buyers purchase it by the
 tick. Deals settle on chain with escrow, private notes, and end-to-end encrypted
 streaming, so neither side has to trust the other to be paid or served fairly.
 
+To publish an offer for your model, follow the [seller guide](https://github.com/gosh-sh/dexdo-cli/blob/main/docs/seller/seller-guide.md).
+
 ## Install
 
 ### One-line install
@@ -245,8 +247,8 @@ label; the label table below the metrics says what each label value means.
 | `dexdo.seller.offer.listed` | observable gauge, f64, `1` | `1` when an ask is authoritatively listed; `0` when its absence is authoritatively known; `NaN` while listing state is unknown. | From the seller's reads of its own asks on the order book, on every export. |
 | `dexdo.seller.offer.unknown` | observable gauge, f64, `1` | Asks with no fresh read: the last read failed or is older than 120 s. A matched ask is final and never counts here. | From the seller's reads of its own asks on the order book, on every export. |
 | `dexdo.seller.offer.recovery_age` | observable gauge, f64, `s` | Seconds since the oldest unresolved offer recovery started; `0` when none. | From the moment an offer post fails until a live ask is seen again, on every export. |
-| `dexdo.seller.offer.isolated` | observable gauge, f64, `1` | Local deal watchers isolated after an error. | When a deal watcher stops on an error or its listener is removed. |
-| `dexdo.seller.offer.events` | counter, u64 | Offer lifecycle transitions. Label `outcome`: `matched`, `expired`, `relisted`, `recovering`, `isolated`. | On each transition of a seller ask. |
+| `dexdo.seller.external.call.errors` | counter, u64 | Failed external operations. Labels `model`, `operation`. | On each failure; blockchain retries have no attempt limit or error-code exclusions. |
+| `dexdo.seller.offer.events` | counter, u64 | Offer lifecycle transitions. Label `outcome`: `matched`, `expired`, `relisted`, `recovering`. | On each transition of a seller ask. |
 | `dexdo.seller.upstream.requests` | counter, u64 | Logical upstream requests, counted once at the end. Labels `model`, `purpose` (`inference`, `probe`), `backend` (`mock`, `openai`, `anthropic`), `outcome` (`success`, `error`, `cancelled`), `error_class` (`none`, `timeout`, `authentication`, `rate_limit`, `stream_protocol`, `unavailable`, `configuration`, `other`). | When an upstream call ends: buyer inference and background uptime probes. |
 | `dexdo.seller.upstream.requests.active` | observable gauge, u64 | Number of active upstream requests. Labels `model`, `purpose` (`inference`, `probe`). | While a request is running, on every export. |
 | `dexdo.seller.upstream.duration` | histogram, f64, `s` | Duration of one logical request. Same labels as `upstream.requests`. | When an upstream call ends. |
@@ -273,7 +275,6 @@ label; the label table below the metrics says what each label value means.
 | | `expired` | The ask reached its deadline unsold. |
 | | `relisted` | The seller posted a fresh ask after one expired. |
 | | `recovering` | Posting an ask failed and the seller is retrying. |
-| | `isolated` | A deal watcher stopped after an error; that deal is no longer supervised by this process. |
 | `purpose` | `inference` | A buyer's request. |
 | | `probe` | The seller's own readiness check. |
 | `backend` | `openai`, `anthropic`, `mock` | OpenAI-compatible provider, native Anthropic API, or the simulated backend, which never reaches a real provider. |

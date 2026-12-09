@@ -6,6 +6,7 @@ use dexdo_core::{ChainBackend, ChainError, DealTerminalSettlement};
 #[path = "seller_policy_metrics_tests.rs"]
 mod metrics_tests;
 
+#[cfg(test)]
 pub(crate) async fn apply_seller_dispute_policy(
     chain: &dyn ChainBackend,
     token_contract: &dexdo_core::TokenContract,
@@ -29,7 +30,54 @@ pub(crate) async fn apply_confirmed_seller_dispute(
 ) -> Result<bool> {
     match policy.dispute_against_me {
         policy::SellerDisputeAgainstMeAction::ReleaseIfClean => {
-            let settlement = chain.release_dispute(token_contract).await?;
+            let settlement = 'release: loop {
+                match chain.release_dispute(token_contract).await {
+                    Ok(settlement) => break Some(settlement),
+                    Err(error) => dexdo::telemetry::seller_external_call_failed(
+                        token_contract,
+                        "release_dispute",
+                        &error,
+                    ),
+                }
+                // A failed reply can follow an applied release. Prove the existing transition
+                // before submitting again; an unreadable/absent state grants no write permission.
+                loop {
+                    tokio::time::sleep(
+                        dexdo_core::params::ClaimConfirmationParams::canonical().poll_interval,
+                    )
+                    .await;
+                    match chain.terminal_settlement(token_contract).await {
+                        Ok(Some(_)) => break,
+                        Ok(None) => {}
+                        Err(error) => {
+                            dexdo::telemetry::seller_external_call_failed(
+                                token_contract,
+                                "release_read",
+                                &error,
+                            );
+                            continue;
+                        }
+                    }
+                    match chain.deal_state(token_contract).await {
+                        Ok(Some(state)) if state.is_stopped() => break,
+                        Ok(Some(state)) if state.disputed => continue 'release,
+                        Ok(_) => continue,
+                        Err(error) => {
+                            dexdo::telemetry::seller_external_call_failed(
+                                token_contract,
+                                "release_read",
+                                &error,
+                            );
+                            continue;
+                        }
+                    }
+                }
+                break None;
+            };
+            let settlement = settlement
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "confirmed_by_readback".to_owned());
             dexdo::telemetry::deal_settled(token_contract);
             let token_contract = dexdo_core::address::display_self_dapp(token_contract);
             println!(

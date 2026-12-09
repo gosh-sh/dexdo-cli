@@ -94,6 +94,10 @@ async fn anthropic_fixture() -> (AnthropicConfig, tokio::task::JoinHandle<()>) {
         model: "fixture-model".into(),
         frame_model: "fixture-frame".into(),
         api_key_env: "PATH".into(),
+        first_output_timeout: std::time::Duration::from_secs(
+            dexdo_core::params::SELLER_PROVIDER_FIRST_OUTPUT_TIMEOUT_SECS.get(),
+        ),
+        response_timeout: dexdo_core::params::UPSTREAM_UNSTREAMED_RESPONSE_TIMEOUT,
     };
     (config, server)
 }

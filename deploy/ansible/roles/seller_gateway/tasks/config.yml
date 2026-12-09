@@ -1,0 +1,85 @@
+---
+# The directory tree and everything rendered into it. This is where the old
+# `server.sh install` lived: it built models.json from a @VAR@ template with a
+# python block, copied policy.json, wrote the provider key and set the modes.
+# All four are Ansible's job, and each is one task here.
+
+- name: Create the deployment directories
+  become: yes
+  ansible.builtin.file:
+    path: "{{ seller_gateway_dir }}/{{ item.path }}"
+    state: directory
+    owner: "{{ ansible_user }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "", mode: "0755" }
+    - { path: bin, mode: "0755" }
+    - { path: logs, mode: "0755" }
+    - { path: manifest, mode: "0755" }
+    # 0700: state holds the note pool and the wallet binding, secrets holds
+    # the provider key.
+    - { path: state, mode: "0700" }
+    - { path: secrets, mode: "0700" }
+  loop_control:
+    label: "{{ item.path | default('(root)', true) }}"
+
+# no_log: the file carries UPSTREAM_API_KEY. A diff of it in the playbook
+# output would print the provider key into every terminal and CI log that
+# ever runs this.
+- name: Render .env
+  ansible.builtin.template:
+    src: env.j2
+    dest: "{{ seller_gateway_dir }}/.env"
+    mode: "0600"
+  no_log: true
+  diff: false
+  register: _sg_env
+
+# Straight into state/, not into the deploy root for a script to copy.
+- name: Render policy.json
+  ansible.builtin.template:
+    src: policy.json.j2
+    dest: "{{ seller_gateway_dir }}/state/policy.json"
+    mode: "0600"
+  register: _sg_policy
+
+# Replaces models.json.tmpl and the python block that expanded its @VAR@
+# markers from .env -- a template of a template, which existed only because
+# bash has no templating.
+- name: Render models.json
+  ansible.builtin.template:
+    src: models.json.j2
+    dest: "{{ seller_gateway_dir }}/state/models.json"
+    mode: "0600"
+  register: _sg_models
+
+# The VALUE of the provider key, in its own 0600 file. models.json holds only
+# the NAME of the variable. It is deliberately NOT in the supervisord program
+# config: that one lives in /etc/supervisor/conf.d, which is world-readable.
+- name: Write the provider key
+  ansible.builtin.copy:
+    content: |
+      {{ seller_gateway_api_key_env }}={{ seller_gateway_upstream_api_key | quote }}
+      OTEL_EXPORTER_OTLP_METRICS_HEADERS={{ seller_gateway_metrics_headers | quote }}
+    dest: "{{ seller_gateway_dir }}/secrets/upstream.env"
+    mode: "0600"
+  no_log: true
+  diff: false
+  register: _sg_secret
+
+# Written by `dexdo note deploy` on the box, not by this role -- but if it is
+# there, its mode is ours to keep right. It holds owner_secret_key_hex.
+- name: Tighten the note pool's mode if it exists
+  ansible.builtin.file:
+    path: "{{ seller_gateway_dir }}/state/pn_pool.json"
+    mode: "0600"
+  failed_when: false
+  changed_when: false
+
+# Whether a market exists decides two things further down: the supervisord
+# program's autostart, and whether service.yml starts anything at all. Read
+# here because manager.yml needs it and runs first.
+- name: Look for a provisioned market
+  ansible.builtin.stat:
+    path: "{{ seller_gateway_dir }}/state/market.json"
+  register: _sg_market

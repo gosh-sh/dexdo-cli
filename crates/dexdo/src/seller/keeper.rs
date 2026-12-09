@@ -103,9 +103,12 @@ impl KeeperClock for SystemClock {
 /// only after a live subscription was already established and coherent account absence therefore means
 /// terminal destruction. A stopped `TokenContract` remains a terminal `Some(snapshot)`.
 
-/// Returning an error stops the keeper before its next decision or write.
+/// Every chain error retries on the same keeper. Local accounting validation still precedes writes.
 #[async_trait]
 pub trait SubscriptionKeeperObserver: Send + Sync {
+    fn observe_chain_unavailable(&self, _token_contract: &TokenContract, _error: &ChainError) {}
+    fn observe_chain_available(&self, _token_contract: &TokenContract) {}
+
     async fn observe(
         &self,
         token_contract: &TokenContract,
@@ -174,16 +177,7 @@ async fn drive_subscription_keeper_with_clock_and_observer(
 ) -> Result<u128, ChainError> {
     let mut cursor = KeeperCursor::default();
     loop {
-        match keeper_step(
-            chain,
-            token_contract,
-            bounds,
-            clock.now_unix()?,
-            &mut cursor,
-            observer,
-        )
-        .await?
-        {
+        match keeper_step(chain, token_contract, bounds, clock, &mut cursor, observer).await? {
             KeeperStep::NotSubscription => {
                 return Err(ChainError::Chain(format!(
                     "TokenContract {}: subscription keeper was started for an ordinary deal",
@@ -201,14 +195,13 @@ async fn keeper_step(
     chain: &dyn ChainBackend,
     token_contract: &TokenContract,
     bounds: ClaimBounds,
-    now: u64,
+    clock: &dyn KeeperClock,
     cursor: &mut KeeperCursor,
     observer: &dyn SubscriptionKeeperObserver,
 ) -> Result<KeeperStep, ChainError> {
     let Some(observed) = read_accepted_snapshot(chain, token_contract, cursor, observer).await?
     else {
         return if let Some(tokens_final) = cursor.terminal_tokens_final() {
-            observer.observe(token_contract, None).await?;
             Ok(KeeperStep::Terminal(tokens_final))
         } else {
             Err(ChainError::Chain(format!(
@@ -219,7 +212,8 @@ async fn keeper_step(
         };
     };
 
-    match plan(observed, bounds, now, token_contract)? {
+    // Required reads and local accounting can wait across a week boundary.
+    match plan(observed, bounds, clock.now_unix()?, token_contract)? {
         KeeperPlan::NotSubscription => return Ok(KeeperStep::NotSubscription),
         KeeperPlan::Terminal => {
             return Ok(KeeperStep::Terminal(observed.deal.tokens_final));
@@ -234,10 +228,9 @@ async fn keeper_step(
     // own boundary decide if a concurrent claim/keeper/STOP changed the answer.
     let Some(pre_write) = read_accepted_snapshot(chain, token_contract, cursor, observer).await?
     else {
-        observer.observe(token_contract, None).await?;
         return Ok(KeeperStep::Terminal(observed.deal.tokens_final));
     };
-    let action = plan(pre_write, bounds, now, token_contract)?;
+    let action = plan(pre_write, bounds, clock.now_unix()?, token_contract)?;
     match action {
         KeeperPlan::NotSubscription => return Ok(KeeperStep::NotSubscription),
         KeeperPlan::Terminal => {
@@ -254,12 +247,12 @@ async fn keeper_step(
         KeeperPlan::SettleWeek(_) => chain.settle_week(token_contract).await,
         KeeperPlan::NotSubscription | KeeperPlan::Terminal | KeeperPlan::Wait(_) => unreachable!(),
     };
+    if let Err(error) = &submit {
+        crate::telemetry::seller_external_call_failed(token_contract, "keeper", error);
+    }
 
     // Reconcile even after an error: an HTTP response may be lost after the permissionless call applied.
     let post_write = read_accepted_snapshot(chain, token_contract, cursor, observer).await?;
-    if post_write.is_none() {
-        observer.observe(token_contract, None).await?;
-    }
     let step = reconcile_write(
         token_contract,
         bounds,
@@ -516,14 +509,52 @@ async fn read_accepted_snapshot(
     cursor: &mut KeeperCursor,
     observer: &dyn SubscriptionKeeperObserver,
 ) -> Result<Option<KeeperSnapshot>, ChainError> {
-    let snapshot = chain.deal_snapshot(token_contract).await?;
-    if let Some(snapshot) = snapshot.as_ref() {
-        let keeper_snapshot = KeeperSnapshot::from(snapshot);
-        cursor.accept(token_contract, keeper_snapshot)?;
-        observer.observe(token_contract, Some(snapshot)).await?;
-        return Ok(Some(keeper_snapshot));
+    loop {
+        let result = async {
+            let snapshot = loop {
+                match chain.deal_snapshot(token_contract).await {
+                    Ok(snapshot) => break snapshot,
+                    Err(error) => {
+                        crate::telemetry::seller_external_call_failed(
+                            token_contract,
+                            "read",
+                            &error,
+                        );
+                        observer.observe_chain_unavailable(token_contract, &error);
+                        tokio::time::sleep(
+                            dexdo_core::params::ClaimConfirmationParams::canonical().poll_interval,
+                        )
+                        .await;
+                    }
+                }
+            };
+            if let Some(snapshot) = snapshot.as_ref() {
+                let accepted = KeeperSnapshot::from(snapshot);
+                cursor.accept(token_contract, accepted)?;
+                observer.observe(token_contract, Some(snapshot)).await?;
+                return Ok(Some(accepted));
+            }
+            if cursor.terminal_tokens_final().is_some() {
+                observer.observe(token_contract, None).await?;
+            }
+            Ok(None)
+        }
+        .await;
+        match result {
+            Ok(snapshot) => {
+                observer.observe_chain_available(token_contract);
+                return Ok(snapshot);
+            }
+            Err(error @ ChainError::StorageUnavailable(_)) => {
+                observer.observe_chain_unavailable(token_contract, &error);
+                tokio::time::sleep(
+                    dexdo_core::params::ClaimConfirmationParams::canonical().poll_interval,
+                )
+                .await;
+            }
+            Err(error) => return Err(error),
+        }
     }
-    Ok(None)
 }
 
 fn reconcile_write(
@@ -564,25 +595,21 @@ fn reconcile_write(
         return Ok(KeeperStep::Progress);
     }
 
+    if submit.is_err() {
+        return Ok(KeeperStep::Wait(
+            dexdo_core::params::ClaimConfirmationParams::canonical().poll_interval,
+        ));
+    }
+
     if let KeeperPlan::SettleWeek(target) = action {
-        let submit = submit
-            .err()
-            .map(|error| format!("; submit error: {error}"))
-            .unwrap_or_default();
         return Err(ChainError::Chain(format!(
             "TokenContract {}: settleWeek expected exact scheduled weekIndex \
-             {target} or terminal state, observed weekIndex {}{submit}",
+             {target} or terminal state, observed weekIndex {}",
             display_token_contract(token_contract),
             after.subscription.week_index
         )));
     }
 
-    if let Err(error) = submit {
-        return Err(ChainError::Chain(format!(
-            "TokenContract {}: {action:?} failed and strict state did not advance: {error}",
-            display_token_contract(token_contract)
-        )));
-    }
     Err(ChainError::Chain(format!(
         "TokenContract {}: {action:?} returned success without a strict state transition",
         display_token_contract(token_contract)
@@ -655,6 +682,8 @@ mod tests {
     use std::collections::VecDeque;
     use std::future::pending;
     use std::sync::{Arc, Mutex};
+
+    include!("keeper_2294_tests.rs");
 
     const TC: &str = "0:keeper";
     const START: u64 = 1_000;
@@ -736,6 +765,7 @@ mod tests {
         ReplaceAndLoseResponse(Option<KeeperSnapshot>),
         NoTransition,
         Fail,
+        Unavailable,
     }
 
     struct BackendState {
@@ -746,6 +776,7 @@ mod tests {
         settle_calls: usize,
         snapshot_read_calls: usize,
         snapshot_reads: VecDeque<Option<KeeperSnapshot>>,
+        snapshot_errors: std::collections::BTreeMap<usize, ChainError>,
     }
 
     struct ScriptedBackend {
@@ -763,6 +794,7 @@ mod tests {
                     settle_calls: 0,
                     snapshot_read_calls: 0,
                     snapshot_reads: VecDeque::new(),
+                    snapshot_errors: Default::default(),
                 }),
             }
         }
@@ -807,6 +839,9 @@ mod tests {
                 }
                 Effect::NoTransition => Ok(()),
                 Effect::Fail => Err(ChainError::Contract("contract refused".to_string())),
+                Effect::Unavailable => {
+                    Err(ChainError::Transport("temporary producer outage".into()))
+                }
             }
         }
     }
@@ -891,6 +926,10 @@ mod tests {
         ) -> Result<Option<DealChainSnapshot>, ChainError> {
             let mut state = self.state.lock().unwrap();
             state.snapshot_read_calls += 1;
+            let ordinal = state.snapshot_read_calls;
+            if let Some(error) = state.snapshot_errors.remove(&ordinal) {
+                return Err(error);
+            }
             if let Some(value) = state.snapshot_reads.pop_front() {
                 return Ok(value.map(authoritative_snapshot));
             }
@@ -1013,7 +1052,15 @@ mod tests {
         cursor: &mut KeeperCursor,
         observer: &dyn SubscriptionKeeperObserver,
     ) -> Result<KeeperStep, ChainError> {
-        keeper_step(backend, &TC.to_string(), bounds(), now, cursor, observer).await
+        keeper_step(
+            backend,
+            &TC.to_string(),
+            bounds(),
+            &ManualClock { now },
+            cursor,
+            observer,
+        )
+        .await
     }
 
     #[tokio::test]
@@ -1516,11 +1563,10 @@ mod tests {
 
         let due = ScriptedBackend::new(snapshot(1, 2, 0));
         due.push_finalize(Effect::Fail);
-        let error = step(&due, START + WINDOW).await.unwrap_err().to_string();
-        assert!(
-            error.contains("failed and strict state did not advance"),
-            "{error}"
-        );
+        assert!(matches!(
+            step(&due, START + WINDOW).await.unwrap(),
+            KeeperStep::Wait(_)
+        ));
         assert_eq!(due.calls(), (1, 0));
 
         let false_success = ScriptedBackend::new(snapshot(1, 2, 0));
@@ -1776,7 +1822,7 @@ mod tests {
             &backend,
             &TC.to_string(),
             bounds(),
-            START,
+            &ManualClock { now: START },
             &mut KeeperCursor::default(),
             &(),
         )
@@ -1790,7 +1836,7 @@ mod tests {
             last_accepted: Some(snapshot(7, 7, 0)),
         };
         assert!(matches!(
-            keeper_step(&backend, &TC.to_string(), bounds(), START, &mut live, &())
+            keeper_step(&backend, &TC.to_string(), bounds(), &ManualClock { now: START }, &mut live, &())
                 .await
                 .unwrap(),
             KeeperStep::Terminal(value) if value == 7 * TICK_SIZE

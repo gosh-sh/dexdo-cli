@@ -1,0 +1,36 @@
+---
+- name: Select the package list for this OS family
+  ansible.builtin.set_fact:
+    _base_packages: "{{ base_packages_debian if ansible_facts['os_family'] == 'Debian' else base_packages_redhat }}"
+
+- name: Fail on an unsupported OS family
+  ansible.builtin.fail:
+    msg: >-
+      {{ ansible_facts['os_family'] }} is not supported. Debian/Ubuntu and RHEL
+      are the tested ones. Add the package list to roles/base/defaults/main.yml.
+  when: ansible_facts['os_family'] not in ['Debian', 'RedHat']
+
+- name: Update the package index (Debian)
+  ansible.builtin.apt:
+    update_cache: true
+    cache_valid_time: 3600
+  when: ansible_facts['os_family'] == 'Debian'
+
+- name: Install base packages
+  ansible.builtin.package:
+    name: "{{ _base_packages }}"
+    state: present
+
+# The version is checked AFTER installing: the image may ship a python older
+# than we need, and this is a better place to find out than halfway through
+# server.sh install.
+- name: Read the python3 version
+  ansible.builtin.command: python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])'
+  register: _py
+  changed_when: false
+  check_mode: false   # a query, not a change: it must run under --check too
+
+- name: Check python3 is at least {{ base_python_min }}
+  ansible.builtin.fail:
+    msg: "python3 {{ _py.stdout }} - need at least {{ base_python_min }} (sglang's floor)"
+  when: _py.stdout is version(base_python_min, '<')

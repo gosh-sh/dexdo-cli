@@ -1,0 +1,56 @@
+---
+- name: Configure optional TC gas maintenance
+  when: seller_gateway_auto_topup | string == '1'
+  block:
+    - name: Select the pinned tvm-cli Linux artifact
+      ansible.builtin.set_fact:
+        _sg_tvm_arch: "{{ {'x86_64': 'amd64', 'amd64': 'amd64', 'aarch64': 'arm64', 'arm64': 'arm64'}.get(ansible_facts['architecture'], '') }}"
+
+    - name: Require a supported tvm-cli platform
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['system'] == 'Linux'
+          - _sg_tvm_arch | length > 0
+        fail_msg: "TC auto-topup supports Linux amd64 and arm64."
+
+    - name: Prepare the pinned tvm-cli artifact directory
+      ansible.builtin.file:
+        path: "{{ seller_gateway_dir }}/bin/.tvm-cli-{{ seller_gateway_tvm_sdk_version }}-{{ _sg_tvm_arch }}"
+        state: directory
+        mode: "0755"
+
+    - name: Download the pinned tvm-cli release
+      ansible.builtin.get_url:
+        url: "https://github.com/tvmlabs/tvm-sdk/releases/download/v{{ seller_gateway_tvm_sdk_version }}/tvm-cli-{{ seller_gateway_tvm_sdk_version }}-linux-musl-{{ _sg_tvm_arch }}.tar.gz"
+        dest: "{{ seller_gateway_dir }}/bin/.tvm-cli-{{ seller_gateway_tvm_sdk_version }}-{{ _sg_tvm_arch }}/release.tar.gz"
+        mode: "0644"
+
+    - name: Extract the pinned tvm-cli release
+      ansible.builtin.unarchive:
+        src: "{{ seller_gateway_dir }}/bin/.tvm-cli-{{ seller_gateway_tvm_sdk_version }}-{{ _sg_tvm_arch }}/release.tar.gz"
+        dest: "{{ seller_gateway_dir }}/bin/.tvm-cli-{{ seller_gateway_tvm_sdk_version }}-{{ _sg_tvm_arch }}"
+        remote_src: true
+        creates: "{{ seller_gateway_dir }}/bin/.tvm-cli-{{ seller_gateway_tvm_sdk_version }}-{{ _sg_tvm_arch }}/tvm-cli"
+
+    - name: Install tvm-cli atomically
+      ansible.builtin.copy:
+        src: "{{ seller_gateway_dir }}/bin/.tvm-cli-{{ seller_gateway_tvm_sdk_version }}-{{ _sg_tvm_arch }}/tvm-cli"
+        dest: "{{ seller_gateway_dir }}/bin/tvm-cli"
+        remote_src: true
+        mode: "0755"
+
+    - name: Create the ABI configuration directory
+      ansible.builtin.file:
+        path: "{{ seller_gateway_dir }}/state/abi"
+        state: directory
+        mode: "0700"
+
+    - name: Deliver the funding ABIs
+      ansible.builtin.copy:
+        src: "{{ item.source | expanduser }}"
+        dest: "{{ seller_gateway_dir }}/state/abi/{{ item.name }}.abi.json"
+        mode: "0644"
+      loop:
+        - { name: TokenContract, source: "{{ seller_gateway_topup_token_contract_abi }}" }
+        - { name: PrivateNote, source: "{{ seller_gateway_topup_private_note_abi }}" }
+        - { name: RootModel, source: "{{ seller_gateway_topup_root_model_abi }}" }

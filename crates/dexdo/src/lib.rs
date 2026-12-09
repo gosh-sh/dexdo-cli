@@ -99,6 +99,7 @@ pub fn serving_process_ignores_sigpipe() {}
 
 pub mod api_format;
 pub mod buyer;
+mod proxy_status;
 pub mod registry;
 pub mod runtime_events;
 pub mod seller;

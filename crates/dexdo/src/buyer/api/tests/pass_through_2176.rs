@@ -6,13 +6,13 @@ use axum::{extract::OriginalUri, routing::post, Router};
 use serde_json::{json, Value};
 
 /// One request the provider received.
-struct Captured {
+pub(super) struct Captured {
     path: String,
     headers: http::HeaderMap,
     body: Value,
 }
 
-type Captures = Arc<std::sync::Mutex<Vec<Captured>>>;
+pub(super) type Captures = Arc<std::sync::Mutex<Vec<Captured>>>;
 
 /// The provider's error answer for a request that sets `x_fixture_status`.
 const PROVIDER_ERROR: &str = "provider refused sk-fixture-provider-secret";
@@ -126,7 +126,9 @@ fn provider_answer(path: &str, stream: bool) -> (&'static str, String) {
 
 /// A provider that records every request and answers it in the format of its path, with headers a
 /// real provider sends.
-async fn provider(native: bool) -> (UpstreamConfig, Captures, tokio::task::JoinHandle<()>) {
+pub(super) async fn provider(
+    native: bool,
+) -> (UpstreamConfig, Captures, tokio::task::JoinHandle<()>) {
     let captures: Captures = Arc::default();
     let captured = captures.clone();
     let handler = move |OriginalUri(uri): OriginalUri,
@@ -141,6 +143,8 @@ async fn provider(native: bool) -> (UpstreamConfig, Captures, tokio::task::JoinH
             let answer_model = body["x_fixture_model"].as_str().map(str::to_string);
             let truncate = body["x_fixture_truncate"] == true;
             let echo_key = body["x_fixture_echo_key"] == true;
+            let proxy_status = body["x_fixture_proxy_status"] == true;
+            let proxy_key_echo = body["x_fixture_proxy_key_echo"] == true;
             let retry_mode = body["x_fixture_retry"]
                 .as_str()
                 .unwrap_or("seconds")
@@ -202,6 +206,26 @@ async fn provider(native: bool) -> (UpstreamConfig, Captures, tokio::task::JoinH
                 }
             };
             let headers = response.headers_mut();
+            if proxy_key_echo {
+                headers.insert(
+                    "proxy-status",
+                    "provider-edge; details=\"seller-fixture-key\""
+                        .parse()
+                        .unwrap(),
+                );
+            }
+            if proxy_status {
+                headers.append(
+                    "proxy-status",
+                    "provider-edge; error=connection_limit_reached"
+                        .parse()
+                        .unwrap(),
+                );
+                headers.append(
+                    "proxy-status",
+                    "provider-router; received-status=429".parse().unwrap(),
+                );
+            }
             for (name, value) in [
                 ("x-ratelimit-remaining-requests", "7"),
                 ("retry-after", "3"),
@@ -238,6 +262,10 @@ async fn provider(native: bool) -> (UpstreamConfig, Captures, tokio::task::JoinH
             model: "dexdo-mock".into(),
             frame_model: "dexdo-mock".into(),
             api_key_env: key_env,
+            first_output_timeout: std::time::Duration::from_secs(
+                dexdo_core::params::SELLER_PROVIDER_FIRST_OUTPUT_TIMEOUT_SECS.get(),
+            ),
+            response_timeout: dexdo_core::params::UPSTREAM_UNSTREAMED_RESPONSE_TIMEOUT,
         })
     } else {
         UpstreamConfig::OpenAi(OpenAiConfig {
@@ -246,12 +274,13 @@ async fn provider(native: bool) -> (UpstreamConfig, Captures, tokio::task::JoinH
             frame_model: "dexdo-mock".into(),
             api_key_env: key_env,
             identity_aliases: Vec::new(),
+            ..Default::default()
         })
     };
     (upstream, captures, task)
 }
 
-async fn harness(upstream: UpstreamConfig) -> WeeklyRouteHarness {
+pub(super) async fn harness(upstream: UpstreamConfig) -> WeeklyRouteHarness {
     weekly_route_harness_gated_with_policy(WeeklyRouteScenario {
         claimed: PROBE_CLAIM,
         subscription: false,
@@ -265,7 +294,7 @@ async fn harness(upstream: UpstreamConfig) -> WeeklyRouteHarness {
     .await
 }
 
-fn client_request(path: &str, stream: bool) -> Value {
+pub(super) fn client_request(path: &str, stream: bool) -> Value {
     let mut body = if path == "/v1/responses" {
         json!({"model":"dexdo-mock","input":"answer","max_output_tokens":4,"stream":stream,
             "reasoning":{"effort":"high"}})
@@ -281,7 +310,7 @@ fn client_request(path: &str, stream: bool) -> Value {
     body
 }
 
-async fn send(
+pub(super) async fn send(
     harness: &WeeklyRouteHarness,
     path: &str,
     headers: &[(&str, &str)],

@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "seller": {
+    "on": {
+      "after_deal_done": "{{ seller_gateway_policy_after_deal_done }}",
+      "buyer_no_show": "{{ seller_gateway_policy_buyer_no_show }}",
+      "dispute_against_me": "{{ seller_gateway_policy_dispute_against_me }}",
+      "chain_unavailable": "{{ seller_gateway_policy_chain_unavailable }}"
+    },
+    "max_open_deals": {{ seller_gateway_max_open_deals }}
+  },
+  "buyer": {
+    "on": {
+      "no_handover_after_match": "wait_then_reclaim",
+      "malformed_handover": "reclaim",
+      "dead_gateway": "retry_then_reclaim",
+      "empty_stream": "reclaim",
+      "seller_stalls_mid_stream": "accept_delivered_then_reclaim",
+      "bad_output_scam": "stop"
+    },
+    "failover": {
+      "max_sellers_to_try": 1,
+      "total_spend_cap_shells": 5
+    }
+  }
+}

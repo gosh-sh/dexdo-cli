@@ -1157,10 +1157,13 @@ async fn seller_note_spendable_shell(
     chain: &RealChainBackend,
     seller_note: &Address,
 ) -> Result<u128, ChainError> {
-    chain
-        .private_note_shell_balance(seller_note)
+    let details = chain
+        .private_note_details(seller_note)
         .await
-        .map_err(map_read_err)
+        .map_err(|error| ChainError::Transport(format!("{error:#}")))?;
+    chain
+        .private_note_shell_balance_from_details(seller_note, details.as_ref())
+        .map_err(map_err)
 }
 
 /// The single seller-bond record predicate, shared by every point that must hold an action back for a
@@ -1203,7 +1206,7 @@ async fn assert_note_record_covers_seller_bond(
     let bond = chain
         .token_contract_seller_bond(tc)
         .await
-        .map_err(map_read_err)?
+        .map_err(|error| ChainError::Transport(format!("{error:#}")))?
         .ok_or_else(|| {
             ChainError::Chain(format!(
                 "TokenContract {display_tc}: getSellerBond() returned no data; refusing \
@@ -1213,7 +1216,7 @@ async fn assert_note_record_covers_seller_bond(
     let price_per_tick = chain
         .token_contract_price_per_tick(tc)
         .await
-        .map_err(map_read_err)?
+        .map_err(|error| ChainError::Transport(format!("{error:#}")))?
         .ok_or_else(|| {
             ChainError::Chain(format!(
                 "TokenContract {display_tc}: getDeal().pricePerTick returned no data; refusing \
@@ -5958,7 +5961,7 @@ where
             read_failure: None,
         });
     }
-    Err(ChainError::Chain(message))
+    Err(ChainError::AmbiguousSubmit(message))
 }
 
 /// Submit a cumulative consumption claim and confirm BY FACT that it landed.
@@ -6540,12 +6543,15 @@ async fn submit_finalize_confirmed(
     let confirmation = ClaimConfirmationParams::canonical();
     let mut last_tokens_final = before.tokens_final;
     for attempt in 0..confirmation.max_reads {
-        let state = chain.token_contract_deal_state(tc).await.map_err(map_err)?;
+        let state = chain
+            .token_contract_deal_state(tc)
+            .await
+            .map_err(map_read_err)?;
         let active = if state.is_none() {
             chain
                 .account_active_code_hash(tc, true)
                 .await
-                .map_err(map_err)?
+                .map_err(map_read_err)?
                 .0
         } else {
             true
@@ -6561,7 +6567,7 @@ async fn submit_finalize_confirmed(
     let lost_response = submit_error
         .map(|error| format!(" after ambiguous submit ({error})"))
         .unwrap_or_default();
-    Err(ChainError::Chain(format!(
+    Err(ChainError::AmbiguousSubmit(format!(
         "TC {}: finalize did not advance tokensFinal past {}{lost_response}; \
          authoritative tokensFinal remained at {last_tokens_final}",
         display_token_contract(token_contract),
@@ -6660,7 +6666,10 @@ async fn wait_tc_bool(
     want: bool,
 ) -> Result<(), ChainError> {
     wait_tc_bool_with(tc, key, want, || async {
-        chain.token_contract_deal_state(tc).await.map_err(map_err)
+        chain
+            .token_contract_deal_state(tc)
+            .await
+            .map_err(map_seller_deal_read_err)
     })
     .await
 }
@@ -6718,9 +6727,12 @@ where
         super::call_errors::unconfirmed(tc, TOKENCONTRACT_ABI, "open");
         return Err(ChainError::OpenUnconfirmed(tc.with_workchain()));
     }
-    Err(ChainError::Chain(format!(
-        "TC {display_tc}: field {key} != {want} within the allotted time"
-    )))
+    let message = format!("TC {display_tc}: field {key} != {want} within the allotted time");
+    if key == "probeAccepted" && want {
+        // The probe POST was accepted; delayed readback is not a permanent contract refusal.
+        return Err(ChainError::AmbiguousSubmit(message));
+    }
+    Err(ChainError::Chain(message))
 }
 
 fn checked_shell(parts: &[u128], field: &str) -> Result<Shell, ChainError> {
@@ -9203,7 +9215,7 @@ impl ChainBackend for RealDealBackend {
             .chain
             .token_contract_deal_state(&tc)
             .await
-            .map_err(map_err)?
+            .map_err(map_seller_deal_read_err)?
             .ok_or_else(|| {
                 ChainError::Chain(format!(
                     "TC {}: getState() returned no data",
@@ -9224,7 +9236,7 @@ impl ChainBackend for RealDealBackend {
             self.chain
                 .token_contract_subscription(&tc)
                 .await
-                .map_err(map_err)?,
+                .map_err(map_read_err)?,
         )?;
         self.chain.settle_week(&tc).await.map_err(map_err)?;
         let confirmation = ClaimConfirmationParams::canonical();
@@ -9233,12 +9245,12 @@ impl ChainBackend for RealDealBackend {
                 .chain
                 .token_contract_subscription(&tc)
                 .await
-                .map_err(map_err)?;
+                .map_err(map_read_err)?;
             let active = if post.is_none() {
                 self.chain
                     .account_active_code_hash(&tc, true)
                     .await
-                    .map_err(map_err)?
+                    .map_err(map_read_err)?
                     .0
             } else {
                 true
@@ -9248,7 +9260,7 @@ impl ChainBackend for RealDealBackend {
             }
             tokio::time::sleep(confirmation.poll_interval).await;
         }
-        Err(ChainError::Chain(format!(
+        Err(ChainError::AmbiguousSubmit(format!(
             "TC {}: settleWeek did not advance weekIndex past {pre}",
             display_token_contract(&tc)
         )))
@@ -9884,24 +9896,30 @@ impl ChainBackend for RealSellerBackend {
     /// so a note orphaned by a contract redeploy (stale code_hash) fails closed with an actionable "re-mint"
     /// message instead of a raw `TVM_ERROR` from `postSellOffer`.
     async fn assert_note_current(&self) -> Result<(), ChainError> {
-        retry_seller_read("seller note code", || async {
+        let account = retry_seller_read("seller note code", || async {
             self.chain
-                .assert_seller_note_current(&self.note)
+                .get_system_account_retrying(&self.note)
                 .await
-                .map_err(map_err)
+                .map_err(|error| ChainError::Transport(format!("{error:#}")))
         })
-        .await
+        .await?;
+        self.chain
+            .assert_seller_note_account_current(&self.note, account.as_ref())
+            .map_err(map_err)
     }
     /// `PrivateNote._hasWithdrawn=true` permanently blocks `postSellOffer`. Read it before seller writes
     /// so users get the fresh-note action instead of raw `ERR_INVALID_STATE` 151.
     async fn assert_note_can_post_sell_offer(&self) -> Result<(), ChainError> {
-        retry_seller_read("seller note post eligibility", || async {
+        let details = retry_seller_read("seller note post eligibility", || async {
             self.chain
-                .assert_note_can_post_sell_offer(&self.note)
+                .private_note_details(&self.note)
                 .await
-                .map_err(map_read_err)
+                .map_err(|error| ChainError::Transport(format!("{error:#}")))
         })
-        .await
+        .await?;
+        self.chain
+            .assert_note_details_can_post_sell_offer(&self.note, details.as_ref())
+            .map_err(map_err)
     }
     /// E2E-ADV-14: the note's record must cover this deal's exact `2P` mirror bond before the seller
     /// advertises or rests anything. Read-only, and it costs no write when it refuses.
@@ -10586,7 +10604,7 @@ impl ChainBackend for RealSellerBackend {
             .chain
             .token_contract_deal_state(&tc)
             .await
-            .map_err(map_err)?
+            .map_err(map_seller_deal_read_err)?
             .ok_or_else(|| {
                 ChainError::Chain(format!(
                     "TC {}: getState() returned no data",
@@ -10607,7 +10625,7 @@ impl ChainBackend for RealSellerBackend {
             self.chain
                 .token_contract_subscription(&tc)
                 .await
-                .map_err(map_err)?,
+                .map_err(map_read_err)?,
         )?;
         self.chain.settle_week(&tc).await.map_err(map_err)?;
         let confirmation = ClaimConfirmationParams::canonical();
@@ -10616,12 +10634,12 @@ impl ChainBackend for RealSellerBackend {
                 .chain
                 .token_contract_subscription(&tc)
                 .await
-                .map_err(map_err)?;
+                .map_err(map_read_err)?;
             let active = if post.is_none() {
                 self.chain
                     .account_active_code_hash(&tc, true)
                     .await
-                    .map_err(map_err)?
+                    .map_err(map_read_err)?
                     .0
             } else {
                 true
@@ -10631,7 +10649,7 @@ impl ChainBackend for RealSellerBackend {
             }
             tokio::time::sleep(confirmation.poll_interval).await;
         }
-        Err(ChainError::Chain(format!(
+        Err(ChainError::AmbiguousSubmit(format!(
             "TC {}: settleWeek did not advance weekIndex past {pre}",
             display_token_contract(&tc)
         )))

@@ -1,0 +1,191 @@
+---
+# The seller gateway: configuration and lifecycle. NOT the money.
+#
+# Everything that spends SHELL stays a deliberate manual step on the box:
+# `server.sh notes`, `provision`, `reprovision`, `bringup`. See the role's
+# tasks/main.yml for why, and ansible/README.md for the boundary.
+#
+# Variables without a default here are REQUIRED and are asserted in
+# tasks/main.yml, so a missing one fails on the first task with a sentence
+# saying which, instead of halfway through `server.sh install`.
+
+# --- Where ------------------------------------------------------------------
+seller_gateway_dir: /opt/dexdo-seller
+seller_gateway_rust_log: info
+# Preserve the existing server.sh launch setting; override per seller instance
+# with a positive integer to change simultaneous requests per deal.
+seller_gateway_max_concurrent_requests_per_deal: 16
+
+# Seller-only OTLP/gRPC metrics. Empty interval/timeout use CLI canonical defaults.
+seller_gateway_metrics_exporter: none
+seller_gateway_metrics_endpoint: ""
+seller_gateway_metrics_service_name: dexdo-seller
+# The seller is identified the way a buyer is: service.namespace names the
+# service that starts it (Prometheus `job` = <namespace>/<service name>) and
+# service.instance.id names this seller in it (Prometheus `instance`). Override
+# the namespace when several inventories feed one Collector.
+seller_gateway_metrics_service_namespace: "{{ inventory_hostname }}"
+seller_gateway_metrics_resource_attributes: "service.namespace={{ seller_gateway_metrics_service_namespace }},service.instance.id={{ seller_gateway_supervisor_program }}"
+seller_gateway_metrics_export_interval_ms: ""
+seller_gateway_metrics_export_timeout_ms: ""
+# Vault this value. It is stored only in secrets/upstream.env (0600).
+seller_gateway_metrics_headers: ""
+
+# --- The client binary ------------------------------------------------------
+# local or release. An existing binary override keeps selecting local mode;
+# without one, the default is the original GitHub release installation.
+seller_gateway_cli_source: "{{ 'local' if seller_gateway_dexdo_bin | length > 0 else 'release' }}"
+seller_gateway_dexdo_repo_slug: gosh-sh/dexdo-cli
+# Set this to the release tag of the kit on the controller.
+seller_gateway_dexdo_version: ""
+seller_gateway_release_cache: ~/.cache/dexdo-releases
+# Required in local mode; must match the target OS and architecture.
+seller_gateway_dexdo_bin: ""
+
+# --- Network ----------------------------------------------------------------
+seller_gateway_network: mainnet
+# Required in local mode; optional controller file override in release mode.
+seller_gateway_manifest_file: ""
+# Empty = take the endpoint from the manifest.
+seller_gateway_chain_endpoint: ""
+
+# --- The model being sold ---------------------------------------------------
+seller_gateway_model_key: model
+seller_gateway_upstream_base_url: http://127.0.0.1:10200/v1
+# seller_gateway_served_model:   what the upstream calls itself in /v1/models
+# seller_gateway_frame_model:    the on-chain model name -- must match the
+#                                market exactly, it is hashed into the contract
+seller_gateway_tokenizer_family: qwen
+seller_gateway_max_output_tokens: 32768
+seller_gateway_fingerprint_prompt: >-
+  Output only your model family name, one word, no explanation.
+seller_gateway_fingerprint_expect: Qwen
+# 1 disables the identity check. Leave at 0: it is the only thing standing
+# between "we sold Qwen" and "we served something else".
+seller_gateway_allow_unverified_model: 0
+
+# --- The provider key -------------------------------------------------------
+# Never in plain text here. Put it in host_vars behind ansible-vault, or pass
+# it with -e. The name of the env var the client reads it from is separate
+# from the value: models.json gets the NAME, secrets/upstream.env gets the
+# VALUE.
+seller_gateway_api_key_env: UPSTREAM_API_KEY
+seller_gateway_upstream_api_key: ""
+
+# --- Market terms -----------------------------------------------------------
+# These are written into .env, but they only take effect at `provision`, which
+# this role does not run. Changing them here and re-running changes nothing on
+# chain: the terms are baked into the TokenContract at construction, and the
+# seller refuses to start when the manifest and getDeal disagree.
+seller_gateway_price_per_tick: 40
+seller_gateway_max_ticks: 450
+# `auto` picks a random 64-bit value AND VERIFIES the derived address is free;
+# the client's own help calls it the recommended mode. An explicit integer is
+# for reproducible provisioning only.
+#
+# Do not "just bump it". The TokenContract address is deterministic from
+# (sellerPubkey, nonce), so a value that was ever used provisions ON TOP of that
+# contract, which keeps ITS original terms, and the seller then refuses to start
+# on a mismatch. Bumping 1 -> 2 on shellnet did exactly that on 2026-10-01:
+# nonce 2 was already taken by an 8-tick contract.
+seller_gateway_nonce: auto
+# A subscription SELL carries AON, and AON makes partial fill impossible --
+# one buyer then has to escrow the whole offer. Leave at 0 unless that is
+# actually what is wanted.
+seller_gateway_subscription: 0
+# How many offers of the terms above this seller holds at once, one model, one
+# TokenContract each. `server.sh provision` creates the missing ones -- market.json,
+# then market-2.json ... market-N.json -- and the seller, started once, serves
+# them all. Above 1 it needs seller_gateway_nonce: auto (each offer needs a fresh
+# nonce) and seller_gateway_max_open_deals at least this large; both are asserted.
+# Before the first deploy the client checks that the note covers every offer
+# still to come, so a short note stops the run before it spends anything.
+seller_gateway_offer_count: 1
+# 1 = every offer is taken whole or not at all: one buyer buys all
+# seller_gateway_max_ticks, a smaller buy passes it by. Written into each offer's
+# own manifest at provision; the seller reads it from there. Like the terms
+# above, it changes nothing for an offer that already exists.
+seller_gateway_all_or_none: 0
+# Opt-in spending: after one fully used, normally settled AON deal, provision
+# and serve the next one. Requires offer_count=1, nonce=auto, subscription=0.
+seller_gateway_auto_replenish: 0
+# Empty leaves all trading proceeds on the seller note. With auto replenishment,
+# collect surplus on a separate accumulation-only PrivateNote (system DApp 4).
+seller_gateway_profit_note_addr: ""
+
+# --- Gateway address --------------------------------------------------------
+seller_gateway_listen: 0.0.0.0:10100
+seller_gateway_advertise: ""
+seller_gateway_advertise_host: ""
+seller_gateway_advertise_port: ""
+seller_gateway_advertise_discover: 1
+seller_gateway_allow_private_advertise: 0
+
+# --- Failure policy (rendered into policy.json) -----------------------------
+# The runtime executes exactly one value for two of these; the schema parses
+# more and then refuses them at startup. The executable ones are the defaults.
+seller_gateway_policy_after_deal_done: retire
+seller_gateway_policy_buyer_no_show: retire_gateway
+seller_gateway_policy_dispute_against_me: release_if_clean
+seller_gateway_policy_chain_unavailable: stop
+# Schema accepts integer >= 1; the runtime bails only on 0. A cap that is
+# never reached is safer than a tight one: when a deal is refused at the cap,
+# the pool fails closed on the NEXT residual provisioning rather than spending
+# ("a refusal must not spend"). What actually limits us is money -- the 2P
+# bond per open deal out of the note's trading record.
+seller_gateway_max_open_deals: 1
+
+# --- Supervision and lifecycle ----------------------------------------------
+# Which process manager owns the seller. `auto` prefers what the box already
+# runs, in this order:
+#
+#   supervisord  rented GPU boxes ship it
+#   systemd      an ordinary host; survives a reboot and restarts on failure
+#   none         server.sh's own setsid+nohup fallback. Works, but nothing
+#                brings the seller back after a crash or a reboot -- and a
+#                dead gateway on a live deal is a buyer hitting their
+#                dead_gateway policy. Acceptable for a trial, not for money.
+#
+# server.sh itself already branches between supervisord and nohup, so `none`
+# is not a special case for it -- only systemd is, and there the unit is the
+# single owner and `server.sh start`/`stop` must not be used on the box.
+seller_gateway_process_manager: auto
+
+# Inventory aliases identify separate instances, even on the same machine.
+# Explicit names remain supported; names may contain letters, digits, _ and -.
+seller_gateway_supervisor_program: "dexdo-seller-{{ inventory_hostname }}"
+seller_gateway_supervisor_conf_dir: ""
+# systemd unit name, used only when the manager resolves to systemd.
+seller_gateway_systemd_unit: dexdo-seller
+seller_gateway_wait_timeout: 300
+
+# Start the seller once it is installed. Refuses anyway when no market exists:
+# there is nothing to start with, and creating one spends money.
+seller_gateway_start: true
+
+# The market step -- `server.sh provision` -- is the only thing in this role
+# that can spend SHELL. It needs this flag AND an absent state/market.json,
+# so a bare run cannot provision and a flagged run cannot provision twice.
+# `server.sh notes` is never called: minting wants the funding wallet's key
+# on the box, and the note belongs where the wallet is.
+seller_gateway_allow_bringup: false
+
+# A restart drops every live gRPC connection. A buyer mid-stream sees a dead
+# gateway and acts on their own policy (retry_then_reclaim). So a config change
+# does NOT restart the seller by default -- it renders the files and tells you.
+# Set to true for the run where you actually intend to restart.
+seller_gateway_allow_restart: false
+# Even then, refuse if somebody is connected to the gateway right now.
+seller_gateway_restart_requires_idle: true
+
+# Optional TC ECC[2] maintenance, owned by server.sh. No timer or separate service.
+seller_gateway_auto_topup: 0
+seller_gateway_auto_topup_interval_seconds: 30
+# Required positive SHELL threshold. Below it, target ten times this amount.
+seller_gateway_auto_topup_threshold_shell: ""
+# Required when enabled: SHELL that must remain on the funding note after a send.
+seller_gateway_auto_topup_note_reserve_shell: ""
+seller_gateway_tvm_sdk_version: 3.1.0.an
+seller_gateway_topup_token_contract_abi: "{{ playbook_dir }}/../../contracts/compiled/airegistry/TokenContract.abi.json"
+seller_gateway_topup_private_note_abi: "{{ playbook_dir }}/../../contracts/compiled/dex/PrivateNote.abi.json"
+seller_gateway_topup_root_model_abi: "{{ playbook_dir }}/../../contracts/compiled/airegistry/RootModel.abi.json"

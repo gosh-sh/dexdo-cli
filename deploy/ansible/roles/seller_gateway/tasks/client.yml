@@ -1,0 +1,39 @@
+---
+- name: Decide where the binary is
+  ansible.builtin.set_fact:
+    _sg_bin: >-
+      {{ (seller_gateway_dexdo_bin | expanduser)
+         if seller_gateway_cli_source == 'local'
+         else _sg_cache ~ '/dexdo-' ~ _sg_version ~ '-' ~ _sg_arch ~ '-' ~ _sg_os ~ '/dexdo' }}
+
+- name: Ship the network manifest
+  ansible.builtin.copy:
+    src: "{{ seller_gateway_manifest_file | expanduser
+             if seller_gateway_manifest_file | length > 0
+             else _sg_manifest_release }}"
+    dest: "{{ seller_gateway_dir }}/manifest/{{ seller_gateway_network }}.manifest.json"
+    mode: "0644"
+
+- name: Ship the dexdo client
+  ansible.builtin.copy:
+    src: "{{ _sg_bin }}"
+    dest: "{{ seller_gateway_dir }}/bin/dexdo"
+    mode: "0755"
+  register: _sg_binary
+
+# From the role's own files/. What is left of it after the migration: the
+# `run` entry point the process manager executes, and the money verbs
+# (doctor, notes, provision, bringup) that stay a manual step on the box.
+- name: Ship the seller management scripts
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "{{ seller_gateway_dir }}/{{ item }}"
+    mode: "0755"
+  loop:
+    - server.sh
+    - auto-replenish.py
+    - auto-topup.py
+  register: _sg_scripts
+
+- name: Deliver optional TC funding tools
+  ansible.builtin.import_tasks: topup.yml

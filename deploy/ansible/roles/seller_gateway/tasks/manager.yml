@@ -1,0 +1,123 @@
+---
+# Which process manager owns the seller, and its unit.
+#
+# server.sh still branches between supervisord and its own setsid+nohup, so
+# "no supervisord" is not a special case for it. systemd is: there the unit is
+# the single owner, and `server.sh start`/`stop` must not be used on the box
+# or one process would have two managers.
+
+- name: Look for supervisorctl
+  ansible.builtin.shell:
+    cmd: command -v supervisorctl
+  register: _sg_supervisorctl
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Decide which process manager owns the seller
+  ansible.builtin.set_fact:
+    _sg_manager: >-
+      {{ seller_gateway_process_manager
+         if seller_gateway_process_manager != 'auto'
+         else ('supervisord' if _sg_supervisorctl.rc == 0
+               else ('systemd' if ansible_facts['service_mgr'] | default('') == 'systemd'
+                     else 'none')) }}
+
+- name: Fail on a process manager the box cannot provide
+  ansible.builtin.fail:
+    msg: >-
+      seller_gateway_process_manager={{ _sg_manager }}, but this host has no
+      {{ 'supervisorctl' if _sg_manager == 'supervisord' else 'systemd' }}.
+      Leave it at `auto`, or pick one the host actually runs.
+  when: >-
+    (_sg_manager == 'supervisord' and _sg_supervisorctl.rc != 0)
+    or (_sg_manager == 'systemd' and ansible_facts['service_mgr'] | default('') != 'systemd')
+
+- name: Say which process manager was chosen
+  ansible.builtin.debug:
+    msg: >-
+      {{ _sg_manager }}{{ ' -- server.sh setsid+nohup: nothing restarts the
+      seller after a crash or a reboot' if _sg_manager == 'none' else '' }}
+
+# --- supervisord --------------------------------------------------------------
+
+- name: Find supervisord's config directory
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  register: _sg_confdirs
+  loop:
+    - /etc/supervisor/conf.d
+    - /etc/supervisord.d
+    - /etc/supervisor.d
+  when:
+    - _sg_manager == 'supervisord'
+    - seller_gateway_supervisor_conf_dir | length == 0
+
+- name: Decide where the supervisord program config goes
+  ansible.builtin.set_fact:
+    _sg_confdir: >-
+      {{ seller_gateway_supervisor_conf_dir
+         if seller_gateway_supervisor_conf_dir | length > 0
+         else (_sg_confdirs.results | default([])
+               | selectattr('stat.exists', 'defined') | selectattr('stat.exists')
+               | map(attribute='item') | list | first | default('')) }}
+  when: _sg_manager == 'supervisord'
+
+- name: Fail when supervisord has no config directory
+  ansible.builtin.fail:
+    msg: >-
+      supervisord is the chosen manager but no config directory was found.
+      Looked in /etc/supervisor/conf.d, /etc/supervisord.d, /etc/supervisor.d.
+      Set seller_gateway_supervisor_conf_dir.
+  when:
+    - _sg_manager == 'supervisord'
+    - _sg_confdir | default('') | length == 0
+
+# The RHEL family reads *.ini from /etc/supervisord.d, Debian reads *.conf
+# from /etc/supervisor/conf.d. The file is named after the program, so two
+# gateways on one box do not overwrite each other's config.
+- name: Install the supervisord program config
+  become: yes
+  ansible.builtin.template:
+    src: supervisor-program.conf.j2
+    dest: >-
+      {{ _sg_confdir }}/{{ seller_gateway_supervisor_program }}.{{
+        'ini' if _sg_confdir == '/etc/supervisord.d' else 'conf' }}
+    mode: "0644"
+  when: _sg_manager == 'supervisord'
+  register: _sg_supconf
+
+- name: Make supervisord read the new program
+  become: yes
+  ansible.builtin.command:
+    cmd: supervisorctl reread
+  when:
+    - _sg_manager == 'supervisord'
+    - _sg_supconf.changed
+  changed_when: true
+
+- name: Apply the supervisord program
+  become: yes
+  ansible.builtin.command:
+    cmd: supervisorctl update {{ seller_gateway_supervisor_program }}
+  when:
+    - _sg_manager == 'supervisord'
+    - _sg_supconf.changed
+  changed_when: true
+
+# --- systemd ------------------------------------------------------------------
+
+- name: Install the systemd unit
+  ansible.builtin.template:
+    src: seller.service.j2
+    dest: /etc/systemd/system/{{ seller_gateway_systemd_unit }}.service
+    mode: "0644"
+  when: _sg_manager == 'systemd'
+  register: _sg_unit
+
+- name: Reload systemd
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when:
+    - _sg_manager == 'systemd'
+    - _sg_unit.changed

@@ -1,0 +1,19 @@
+---
+# Config directory. Empty = find it by distribution, exactly the way
+# `server.sh supervise` does. Two places knowing the layout are two places
+# to forget it.
+supervisor_conf_dir: ""
+
+# Install supervisord when the box does not run it. Set PER HOST in the
+# inventory -- it is a property of the machine. See inventory.example.yml.
+#
+# False leaves the host alone: our scripts do not require supervisord.
+# server.sh falls back to its own setsid+nohup, and roles/seller_gateway can
+# take a systemd unit instead -- see seller_gateway_process_manager.
+#
+# This default is `true` because it is what our rented boxes want, and
+# because flipping it would change what an existing inventory does. The
+# consequence to know: this role runs BEFORE seller_gateway, so `true` on a
+# systemd host installs supervisord and the systemd branch is never chosen
+# by `auto`.
+supervisor_install: true

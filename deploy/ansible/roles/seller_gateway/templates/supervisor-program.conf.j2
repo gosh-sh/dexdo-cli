@@ -1,0 +1,67 @@
+{{ ansible_managed | comment }}
+# Rendered by ansible/roles/seller_gateway straight into supervisord's config
+# directory. Do not edit on the box.
+#
+# WARNING. This process spends money, and the restart policy here is not a
+# matter of convenience. Read the autorestart note below before changing it.
+
+[program:{{ seller_gateway_supervisor_program }}]
+command={{ seller_gateway_dir }}/server.sh run
+directory={{ seller_gateway_dir }}
+# FALSE until a market exists, and not for tidiness: `supervisorctl update`
+# starts a newly added program immediately, which defeats the role's own check
+# that there is nothing to serve without state/market.json. Measured on the
+# first live run: the program was added, supervisord started it, and it burned
+# its three startretries on "no seller note - run ./server.sh bringup first"
+# before going FATAL. Nothing was spent -- it fails before touching the chain
+# -- but a FATAL program is a false alarm for whoever reads the status next.
+#
+# Once the market is there this flips to true, which is what makes the seller
+# come back by itself after a reboot.
+autostart={{ 'true' if _sg_market.stat.exists else 'false' }}
+
+# unexpected, NOT true. A clean exit of the seller is a normal shutdown under
+# the after_deal_done=retire policy: the deal is closed, the offer is pulled,
+# there is nothing left to do. Restarting after such an exit would post a NEW
+# offer and open a new deal without the operator knowing. A crash (non-zero
+# code) is a different matter: there the deal may still be open, and the seller
+# knows how to pick it back up (readiness=resumed_resting_offer). Two copies
+# cannot happen either way - the instance holds
+# .dexdo-seller.instance.lock in the state directory.
+autorestart=unexpected
+# AUTO_REPLENISH=1 is a separate, explicit spending opt-in: server.sh remains
+# alive across a normal fully consumed AON deal and provisions its successor.
+# Safety refusals stop that wrapper cleanly, without supervisor retry spending.
+exitcodes=0
+
+# The seller reports readiness only after reading the chain, self-probing the
+# gateway and posting the offer. On a live network that takes tens of seconds.
+startsecs=60
+
+# Three attempts, then FATAL. Without a ceiling, a broken generation pin or an
+# unreachable chain gives an endless loop: every attempt hits the network,
+# nothing gets fixed, and nobody notices.
+startretries=3
+
+# Shutdown. SIGINT, not TERM: the signal is handled, and the process exits with
+# {"event":"stopping","reason":"signal"} instead of dying on the spot.
+#
+# WARNING, verified against the live network on 2026-08-27: this does NOT pull
+# the offer off the book. There are no seller_cancel_submit/seller_cancel_terminal
+# events in the log, and the order keeps resting until its own deadline. The
+# seller re-posts its offer once an hour, so a stale order can live for up to an
+# hour - and for all that time a buyer can match against it and run into a dead
+# gateway.
+#
+# That is why the cancel is done by server.sh stop as a separate `orders cancel`
+# call, BEFORE stopping the process. Do not remove it.
+stopsignal=INT
+stopasgroup=true
+killasgroup=true
+# Enough for the cancel plus its confirmation from the chain.
+stopwaitsecs=90
+
+stdout_logfile={{ seller_gateway_dir }}/logs/seller.log
+stdout_logfile_maxbytes=100MB
+stdout_logfile_backups=3
+redirect_stderr=true

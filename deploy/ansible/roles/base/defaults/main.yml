@@ -1,0 +1,37 @@
+---
+# Packages our scripts cannot work without. The list is short on purpose:
+# everything heavy (torch, sglang) is installed into its own venv by the
+# model's server.sh, because the engine version lives in .env next to the
+# benchmarks, and it must not have a second home.
+#
+#   python3         - server.sh builds models.json and parses state with it
+#   python3-venv    - a separate package on Debian/Ubuntu; without it
+#                     `python3 -m venv` breaks silently
+#   curl            - resolving the public address, endpoint checks
+#   rsync           - what deploy.sh uploads with
+#   openssl         - the gateway certificate fingerprint (server.sh fingerprint)
+#   iproute2        - ss, used by server.sh to check the gateway port is bound
+#   ca-certificates - otherwise HTTPS to the chain and to HF is unverified
+base_packages_debian:
+  - python3
+  - python3-venv
+  - python3-pip
+  - curl
+  - rsync
+  - openssl
+  - iproute2
+  - ca-certificates
+  - git
+
+base_packages_redhat:
+  - python3
+  - python3-pip
+  - curl
+  - rsync
+  - openssl
+  - iproute
+  - ca-certificates
+  - git
+
+# Minimum python version.
+base_python_min: "3.10"

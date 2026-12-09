@@ -1,0 +1,77 @@
+---
+# Per-host variables for the seller gateway. Copy to infer-1.yml and fill in.
+#
+# This file replaces the copied deployment tree: there is no longer a second
+# checkout under ~/dexdo/<model>-main with its own server.sh drifting away
+# from the repository's. One checkout, one server.sh, differences only here.
+#
+# Keep host_vars beside your private inventory. Encrypt the example copy
+# before adding the provider key, then edit it through Ansible Vault:
+#     ansible-vault encrypt host_vars/infer-1.yml
+#     ansible-vault edit host_vars/infer-1.yml
+
+# --- Where -------------------------------------------------------------------
+seller_gateway_dir: /opt/dexdo-seller-main
+# Defaults to info. A targeted logging override can be set per instance:
+# seller_gateway_rust_log: "warn,dexdo=debug"
+# Default is 16 to preserve the existing server.sh setting. Override per
+# instance only after checking upstream capacity.
+# seller_gateway_max_concurrent_requests_per_deal: 16
+
+# Supervisord defaults to dexdo-seller-<inventory alias>. Another instance on
+# this host needs another alias, deployment directory and gateway port.
+# Existing legacy deployments can retain their name during a planned migration:
+# seller_gateway_supervisor_program: dexdo-seller
+
+# --- The client --------------------------------------------------------------
+# Download the prebuilt CLI and mainnet manifest from the public release.
+seller_gateway_cli_source: release
+# Replace the placeholder with the release tag of this Ansible kit.
+seller_gateway_dexdo_version: "<release-tag>"
+# For local binaries, see the installation sources in ../README.md.
+
+# --- Network -----------------------------------------------------------------
+seller_gateway_network: mainnet
+
+# --- The model being sold ----------------------------------------------------
+seller_gateway_model_key: qwen38
+# What the upstream answers with in /v1/models.
+seller_gateway_served_model: qwen3.8-27b
+# The ON-CHAIN name. It is hashed into the contract, so it must match the
+# market exactly -- a rename here is a different market, not a relabel.
+seller_gateway_frame_model: Qwen3.8-27B-FP8
+seller_gateway_tokenizer_family: qwen
+seller_gateway_fingerprint_expect: Qwen
+
+# sglang listens on 127.0.0.1:10201 and is not exposed; the gateway reaches it
+# over loopback, so the provider key never leaves the box.
+seller_gateway_upstream_base_url: http://127.0.0.1:10201/v1
+
+# --- Market terms ------------------------------------------------------------
+# Effective at `provision` only, which the role does not run. Listed here so
+# the manual bringup and the config agree about what was posted.
+seller_gateway_price_per_tick: 40
+seller_gateway_max_ticks: 450
+# Leave this `auto`: a random 64-bit value whose address the client checks is
+# free. A number here is for reproducible provisioning only -- an occupied
+# nonce provisions on top of an existing contract with ITS old terms, and
+# "bump it by one" walks straight into the nonces residual deals took.
+seller_gateway_nonce: auto
+# 0 keeps partial fill possible. A subscription SELL carries AON, and then one
+# buyer has to escrow the whole offer.
+seller_gateway_subscription: 0
+
+# --- Gateway address ---------------------------------------------------------
+# 10100 inside, published by the host as 10777.
+seller_gateway_listen: 0.0.0.0:10100
+
+# --- Failure policy ----------------------------------------------------------
+# What actually limits concurrent deals is money, not this number: 2P = 80
+# SHELL of bond per open deal out of the note's trading record. A cap nobody
+# reaches is the safer setting -- a deal refused AT the cap makes the pool
+# fail closed on the next residual provisioning instead of spending.
+seller_gateway_max_open_deals: 225
+
+# --- The provider key --------------------------------------------------------
+# Set this through ansible-vault edit after encrypting the host file.
+seller_gateway_upstream_api_key: ""

@@ -195,6 +195,8 @@ enum OpenedPreparationFailure {
     StopBeforeState,
     StopDuringBoundsRetry,
     InvalidBounds,
+    InvalidClaimState,
+    DisputeAfterOpen,
 }
 
 struct Issue1057ActiveBackend {
@@ -278,6 +280,9 @@ impl ChainBackend for Issue1057ActiveBackend {
         self.inner
             .open_stream(token_contract, enc_endpoint, note)
             .await?;
+        if matches!(self.preparation_failure, Some(OpenedPreparationFailure::DisputeAfterOpen)) {
+            self.inner.disputed.store(true, Ordering::Relaxed);
+        }
         if matches!(
             self.preparation_failure,
             Some(OpenedPreparationFailure::StopBeforeState)
@@ -322,7 +327,12 @@ impl ChainBackend for Issue1057ActiveBackend {
         token_contract: &TokenContract,
     ) -> Result<Option<DealChainState>, ChainError> {
         self.check_post_open_read(1)?;
-        self.inner.deal_state(token_contract).await
+        let mut state = self.inner.deal_state(token_contract).await?;
+        if self.started.load(Ordering::Relaxed) > 0
+            && matches!(self.preparation_failure, Some(OpenedPreparationFailure::InvalidClaimState)) {
+            state.as_mut().unwrap().tokens_pending = u128::MAX;
+        }
+        Ok(state)
     }
 
     async fn deal_snapshot(
@@ -530,26 +540,41 @@ async fn issue_2206_pool_retires_destroyed_deals_before_starting_driver() {
         };
         let shutdown = std::future::pending::<()>().fuse();
         tokio::pin!(shutdown);
-        let outcome = tokio::time::timeout(
-            2 * DEFAULT_MATCH_POLL_INTERVAL,
-            run_seller_pool(
+        let policy = pool_test_policy(1);
+        let mut shutdown_requested = false;
+        let run = run_seller_pool(
                 &pool.seller,
                 vec![pool.deal.clone()],
                 pool.context(),
-                &pool_test_policy(1),
+                &policy,
                 &mut provision,
                 shutdown.as_mut(),
-                &mut false,
-            ),
-        )
+                &mut shutdown_requested,
+            );
+        tokio::pin!(run);
+        if matches!(failure, OpenedPreparationFailure::InvalidBounds) {
+            let repeated_read = async {
+                while active.post_open_bounds_reads.load(Ordering::Relaxed) < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            };
+            tokio::select! {
+                outcome = &mut run => panic!("a failed bounds read must retain recovery: {outcome:?}"),
+                result = tokio::time::timeout(2 * DEFAULT_MATCH_POLL_INTERVAL, repeated_read) =>
+                    result.expect("claim bounds must be read again without starting a driver"),
+            }
+            assert_eq!(active.started.load(Ordering::Relaxed), 0,
+                "unreadable claim bounds must never start the settlement driver");
+            assert_eq!(pool.parent.open_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(pool.parent.post_calls.load(Ordering::Relaxed), 0);
+            assert_eq!(pool.parent.seller_stop_calls.load(Ordering::Relaxed), 0);
+            pool.seller.server_task.abort();
+            continue;
+        }
+        let outcome = tokio::time::timeout(2 * DEFAULT_MATCH_POLL_INTERVAL, run)
         .await
         .expect("the watcher must retire or refuse without starting a driver");
-        if matches!(failure, OpenedPreparationFailure::InvalidBounds) {
-            let error = outcome.expect_err("an active deal with invalid config must fail closed");
-            assert!(format!("{error:#}").contains("claim bounds are malformed"));
-        } else {
-            outcome.expect("STOP must retire the deal without a pool error");
-        }
+        outcome.expect("STOP must retire the deal without a pool error");
         assert_eq!(
             active.post_open_bounds_reads.load(Ordering::Relaxed),
             expected_reads
@@ -890,4 +915,32 @@ async fn issue_1057_consumed_shutdown_between_two_residuals_provisions_once() {
             .contains("seller pool startup interrupted by shutdown"),
         "unexpected interrupted residual error: {error:#}"
     );
+}
+
+#[tokio::test]
+async fn issue_2299_invalid_successful_claim_state_stops_pool_without_zombie_driver() {
+    let pool = issue_1057_pool(8).await;
+    let backend = Arc::new(Issue1057ActiveBackend {
+        inner: pool.parent.clone(), started: AtomicU64::new(0),
+        post_open_faults: AtomicU64::new(0),
+        preparation_failure: Some(OpenedPreparationFailure::InvalidClaimState),
+        post_open_bounds_reads: AtomicU64::new(0),
+    });
+    let mut deal = pool.deal.clone();
+    deal.chain = backend.clone();
+    let delivery = pool.seller.state.delivery(&pool.parent.token_contract);
+    let mut provision = |_: String, _: String, _: u64, _: u64, _: u64| futures::future::ready(Err(anyhow::anyhow!("no new provision")));
+    let shutdown = std::future::pending::<()>().fuse();
+    tokio::pin!(shutdown);
+    let error = tokio::time::timeout(std::time::Duration::from_secs(10), run_seller_pool(
+        &pool.seller, vec![deal], pool.context(), &pool_test_policy(1), &mut provision,
+        shutdown.as_mut(), &mut false,
+    )).await.expect("local validation must stop the pool, not replay Err forever").unwrap_err();
+    assert!(backend.started.load(Ordering::Relaxed) > 0, "failure must follow active driver startup");
+    assert!(error.to_string().contains("by-fact advance failed"), "{error:#}");
+    assert_eq!(pool.parent.claimed.load(Ordering::Relaxed), 0);
+    assert_eq!(pool.parent.probe_submits.load(Ordering::Relaxed), 0);
+    assert_eq!(pool.parent.seller_stop_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(delivery.count.load(Ordering::Relaxed), 0);
+    let _ = pool.seller.server_task.await;
 }

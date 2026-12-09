@@ -239,7 +239,7 @@ impl Shared {
             .unwrap_or(self.started)
     }
 
-    fn write(&mut self, text: &str) {
+    pub(super) fn write(&mut self, text: &str) {
         let _ = self.sink.write_all(text.as_bytes());
         let _ = self.sink.flush();
     }

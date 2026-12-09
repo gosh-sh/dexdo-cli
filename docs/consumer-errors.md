@@ -34,6 +34,17 @@ Invalid purchase ticks retain HTTP 400 on the OpenAI
 endpoints and HTTP 503 on Messages. Machine causes are identical across all
 three endpoints; existing HTTP status policies are preserved.
 
+Updated sellers distinguish a fully spent ordinary purchase with typed
+`dexdo-error-code: deal_budget_exhausted` gRPC metadata. The buyer returns HTTP 503
+with `deal_budget_exhausted` / `new_purchase`, or `renewal_pending` /
+`retry_with_backoff` when continuation was already authorized. This response has
+no capacity retry headers or `onchain_deal_limit` label. Only accepted charges
+covering the whole funded purchase justify this distinction; outstanding
+reservations and an exhausted trial ceiling do not. Older sellers retain their
+generic capacity response. Neither response closes the deal or submits a purchase.
+The same distinction applies to seller refusals during model identity verification
+before the answer starts.
+
 A request does not read the deal from the chain before it reaches the seller. The
 buyer's background observer reads immediately, then pauses for 60 seconds after
 each read; read time and retries add to the interval. Once a read finds the deal
@@ -48,12 +59,19 @@ spent, `subscription_budget_exhausted` still requires waiting for the next cycle
 Renewal guidance reflects existing purchase authorization, not lazy initialization
 or route-replacement support alone.
 
-Retries must be bounded and respect caller cancellation/deadlines. For
+Consumer request retries must be bounded and respect caller cancellation/deadlines. For
 `retry_with_backoff`, use the integration's backoff policy and avoid immediate
 retry loops. A retry hint is a minimum wait recommendation, not a reservation or a guarantee
 that the next request will be admitted; a repeated refusal carries the current hint.
 Neither refusal rendering nor its recovery guidance submits a BUY. The existing
 configured lifecycle/recovery policy continues to govern monetary operations.
+
+The seller retains the same paid deal across blockchain errors and retries its
+blockchain operations indefinitely, regardless of the error code. It resumes
+automatically when the dependency recovers; a failed claim does not remove the
+deal's gateway route. Existing capacity and accounting limits still apply while
+the claim awaits confirmation. Operators can monitor failures through
+`dexdo.seller.external.call.errors`; no deal-isolation metric is exported.
 
 The seller carries the typed busy cause as additive `dexdo-error-code: deal_busy`
 gRPC metadata. Both peers must update for that distinction. A seller without this
@@ -101,3 +119,43 @@ configured recovery policy.
 Unknown codes must be handled conservatively, without automatic new purchases.
 HTTP 410 reports a closed serving session. These pre-answer codes do not replace
 its lifecycle diagnostics or authorize reopening that session.
+
+## Error origin: Proxy-Status
+
+Buyer error responses include the standard `Proxy-Status` field (RFC 9209). Records
+run from the hop closest to the inference provider to the hop closest to the client.
+Each dexdo hop appends its own record without discarding earlier records:
+
+```http
+Proxy-Status: provider-edge; error=connection_limit_reached, dexdo-seller; received-status=429, dexdo-buyer
+Proxy-Status: dexdo-seller; error=http_request_denied, dexdo-buyer
+Proxy-Status: dexdo-buyer; error=tls_certificate_error
+Proxy-Status: dexdo-buyer; error=http_request_denied
+```
+
+These examples respectively describe an upstream HTTP refusal, a seller refusal,
+a buyer failing to establish the pinned seller connection, and a buyer's own local
+refusal (for example a closed deal or exhausted budget). A received HTTP code is
+recorded as `received-status`; it is not itself a proxy error. Only the hop that
+originated an error sets `error`, using the RFC 9209 registry. A relaying hop adds
+its name without `error`. Existing HTTP codes, response bodies and retry guidance
+remain unchanged. Consumers should inspect the ordered records rather than infer
+origin from HTTP 502 or 429 alone.
+
+Seller errors carry the identical list in ASCII gRPC metadata named `proxy-status`.
+The buyer preserves that list and appends `dexdo-buyer`. For an older seller without
+this metadata the list is just `dexdo-buyer`: the seller answered, but finer origin
+information is unavailable. Existing upstream `Proxy-Status` records, including
+multiple field lines and quoted parameter values, keep their original order.
+
+New records are emitted only on error responses. Once a streamed response has
+started with HTTP 200, its headers cannot be changed. Subsequent stream failures
+are outside this mechanism; dexdo does not add `Proxy-Status` trailers.
+
+An upstream HTTP 401/403 refusal of the seller credential is reported as the seller's
+`proxy_configuration_error`; that provider response remains suppressed. Verification
+requests follow the same provenance rules as ordinary requests. A server-generated
+legacy gRPC Status without metadata remains a relay record, even for `Unavailable`
+or `DeadlineExceeded`. A buyer transport error requires a local transport cause.
+Local protocol refusals before the consumer response starts retain records already
+received in the response head, including on an otherwise successful provider response.

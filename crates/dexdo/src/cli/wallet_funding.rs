@@ -1377,6 +1377,50 @@ fn print_ackinacki_funding_notice(message: &str) {
     );
 }
 
+/// Report only the growth since the preceding successful read, in each balance's own units.
+fn partial_funding_notice(
+    requirements: &FundingRequirements,
+    previous: &HotBalances,
+    observed: &HotBalances,
+) -> Option<String> {
+    if requirements.met_by(observed) {
+        return None;
+    }
+    let native = observed.native.saturating_sub(previous.native);
+    let received: BTreeMap<_, _> = observed
+        .balances
+        .iter()
+        .filter_map(|(currency, balance)| {
+            let increase = balance.saturating_sub(previous.get(*currency));
+            (increase > 0).then_some((*currency, increase))
+        })
+        .collect();
+    if native == 0 && received.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Received {}; insufficient funds. Send another {} to the Hot.",
+        render_native_and_ecc_amounts(native, &received),
+        render_native_and_ecc_amounts(
+            requirements.native_shortfall(observed),
+            &requirements.shortfall(observed),
+        ),
+    ))
+}
+
+fn print_partial_funding_notice(
+    requirements: &FundingRequirements,
+    previous: &HotBalances,
+    observed: &HotBalances,
+) {
+    let Some(message) = partial_funding_notice(requirements, previous, observed) else {
+        return;
+    };
+    if !crate::cli::progress::message(&message) {
+        eprintln!("{message}");
+    }
+}
+
 /// Bounds for the wait. Separate from the call so a test can drive Tokio's monotonic clock.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FundingWaitBounds {
@@ -1659,6 +1703,9 @@ where
                 ))
             }
         };
+        if let Some(previous) = &last_observed {
+            print_partial_funding_notice(requirements, previous, &observed);
+        }
         last_observed = Some(observed.clone());
         let mut reconciled_this_pass = false;
         if requirements.met_by(&observed) {
@@ -2543,7 +2590,7 @@ where
                     }
                     None => reader.hot_balances(hot).await,
                 };
-                *observed = match refreshed {
+                let refreshed = match refreshed {
                     Ok(observed) => observed,
                     Err(error)
                         if read_got_no_answer(&error)
@@ -2563,6 +2610,8 @@ where
                         })
                     }
                 };
+                print_partial_funding_notice(requirements, observed, &refreshed);
+                *observed = refreshed;
                 today.shortfall = requirements.shortfall(observed);
                 today.native_shortfall = requirements.native_shortfall(observed);
             }

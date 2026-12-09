@@ -154,6 +154,9 @@ pub trait ClaimStateObserver: Send + Sync {
         ChainUnavailableAction::Stop
     }
 
+    /// Clear only this driver's delivery pause after its required read and accounting succeeded.
+    fn observe_chain_available(&self, _token_contract: &TokenContract) {}
+
     /// Read-only event hook at the fresh probe decision. It is deliberately infallible: losing an operator
     /// output sink must never move, suppress, or duplicate a money-path action.
     fn observe_probe_decision(
@@ -188,32 +191,43 @@ async fn required_claim_state(
     token_contract: &TokenContract,
     observer: &dyn ClaimStateObserver,
 ) -> Result<DealChainState, ChainError> {
-    let state = match chain.deal_state(token_contract).await {
-        Ok(state) => state,
-        Err(error) => {
-            if exhausted_transient_read(&error) {
-                observer.observe_chain_unavailable(token_contract, &error);
+    loop {
+        let result = match chain.deal_state(token_contract).await {
+            Ok(Some(state)) => observer.observe(token_contract, state).map(|()| state),
+            Ok(None) => return Err(ChainError::Chain(format!(
+                "TokenContract {}: getState returned no data while reconciling the cumulative claim high-water",
+                display_token_contract(token_contract)
+            ))),
+            Err(error) => {
+                crate::telemetry::seller_external_call_failed(token_contract, "read", &error);
+                // Preserve the availability policy's read-budget boundary: one failed attempt
+                // still retries without interrupting an otherwise healthy stream.
+                if matches!(error, ChainError::StorageUnavailable(_))
+                    || matches!(&error, ChainError::Chain(message) | ChainError::Transport(message)
+                        if message.contains(CHAIN_READ_EXHAUSTED_MESSAGE_PREFIX))
+                {
+                    observer.observe_chain_unavailable(token_contract, &error);
+                }
+                let poll = ClaimConfirmationParams::canonical().poll_interval;
+                observer.observe_retry_after(token_contract, poll);
+                tokio::time::sleep(poll).await;
+                continue;
             }
-            return Err(error);
+        };
+        match result {
+            Ok(state) => {
+                observer.observe_chain_available(token_contract);
+                return Ok(state);
+            }
+            Err(error @ ChainError::StorageUnavailable(_)) => {
+                observer.observe_chain_unavailable(token_contract, &error);
+                let poll = ClaimConfirmationParams::canonical().poll_interval;
+                observer.observe_retry_after(token_contract, poll);
+                tokio::time::sleep(poll).await;
+            }
+            Err(error) => return Err(error),
         }
     }
-    .ok_or_else(|| {
-        ChainError::Chain(format!(
-            "TokenContract {}: getState returned no data while reconciling the \
-             cumulative claim high-water",
-            display_token_contract(token_contract)
-        ))
-    })?;
-    observer.observe(token_contract, state)?;
-    Ok(state)
-}
-
-fn exhausted_transient_read(error: &ChainError) -> bool {
-    matches!(
-        error,
-        ChainError::Chain(message) | ChainError::Transport(message)
-            if message.contains(CHAIN_READ_EXHAUSTED_MESSAGE_PREFIX)
-    )
 }
 
 fn validated_claim_high_water(
@@ -392,9 +406,17 @@ pub async fn drive_advance_with_observer(
         // This is the seller's probe decision boundary. The accepted probe is the deal's first, already
         // paid tick: usage before and after this point fills it, and only usage beyond it is claimed.
         let deal_delivery_count = delivered.load(Ordering::Acquire);
-        let delivery_at_probe = u128::from(
-            observer.prepare_probe(token_contract, deal_delivery_count.min(TICK_SIZE as u64))?,
-        );
+        let delivery_at_probe = loop {
+            match observer.prepare_probe(token_contract, deal_delivery_count.min(TICK_SIZE as u64))
+            {
+                Ok(prefix) => break u128::from(prefix),
+                Err(error @ ChainError::StorageUnavailable(_)) => {
+                    observer.observe_chain_unavailable(token_contract, &error);
+                    tokio::time::sleep(ClaimConfirmationParams::canonical().poll_interval).await;
+                }
+                Err(error) => return Err(error),
+            }
+        };
         if delivery_at_probe == 0
             || delivery_at_probe > u128::from(deal_delivery_count).min(TICK_SIZE)
         {
@@ -410,19 +432,47 @@ pub async fn drive_advance_with_observer(
                 cumulative_tokens: None,
             },
         );
-        let accept_error = chain.accept_probe(token_contract).await.err();
-        let after_accept = required_claim_state(chain, token_contract, observer).await?;
-        if !after_accept.probe_accepted {
+        let mut recovering_probe = false;
+        loop {
+            if recovering_probe {
+                let state = required_claim_state(chain, token_contract, observer).await?;
+                if state.probe_accepted {
+                    break;
+                }
+                if deal_closed_observed(chain, token_contract, observer).await? {
+                    return Ok(0);
+                }
+                if !state.opened || state.disputed {
+                    return Err(ChainError::Chain(
+                        "probe recovery is no longer actionable".into(),
+                    ));
+                }
+            }
+            let accept_error = chain.accept_probe(token_contract).await.err();
+            if let Some(error) = &accept_error {
+                crate::telemetry::seller_external_call_failed(
+                    token_contract,
+                    "accept_probe",
+                    error,
+                );
+            }
+            let after_accept = required_claim_state(chain, token_contract, observer).await?;
+            if after_accept.probe_accepted {
+                break;
+            }
             if deal_closed_observed(chain, token_contract, observer).await? {
-                // The buyer walked away from the trial before it could be accepted: the probe burned on both
-                // sides and there is nothing left to claim. Not a fault of ours.
                 return Ok(0);
             }
-            return Err(accept_error.unwrap_or_else(|| {
-                ChainError::Chain(format!(
+            match accept_error {
+                Some(error) => {
+                    recovering_probe = true;
+                    observer.observe_chain_unavailable(token_contract, &error);
+                    tokio::time::sleep(ClaimConfirmationParams::canonical().poll_interval).await;
+                }
+                error => return Err(error.unwrap_or_else(|| ChainError::Chain(format!(
                     "TokenContract {token_contract_display}: acceptProbe returned but probeAccepted stayed false"
-                ))
-            }));
+                )))),
+            }
         }
         Some(delivery_at_probe)
     } else {
@@ -496,7 +546,7 @@ pub async fn drive_advance_with_observer(
         tokio::select! {
             biased;
             () = wait_for_claim_close(chain, token_contract) => {
-                observer.observe_terminal(token_contract)?;
+                observe_terminal_with_recovery(token_contract, observer).await?;
                 return Ok(claimed);
             }
             result = wait_for_claim_interval(
@@ -571,6 +621,7 @@ pub async fn drive_advance_with_observer(
             }
             Err(error) => {
                 crate::telemetry::seller_claim_failed(token_contract, next, &error);
+                crate::telemetry::seller_external_call_failed(token_contract, "claim", &error);
                 match error {
                     ChainError::ClaimReplayRecovery { observed, .. } => {
                         claimed.max(observed.unwrap_or(claimed))
@@ -593,7 +644,7 @@ pub async fn drive_advance_with_observer(
         let (state, on_chain) = loop {
             match chain.deal_state(token_contract).await {
                 Ok(Some(state)) if state.is_stopped() => {
-                    observer.observe_terminal(token_contract)?;
+                    observe_terminal_with_recovery(token_contract, observer).await?;
                     return Ok(confirmed_claimed);
                 }
                 Ok(Some(state)) => {
@@ -605,11 +656,24 @@ pub async fn drive_advance_with_observer(
                         )));
                     }
                     if on_chain >= floor {
-                        break (state, on_chain);
+                        match observer.observe(token_contract, state) {
+                            Ok(()) => {
+                                observer.observe_chain_available(token_contract);
+                                break (state, on_chain);
+                            }
+                            Err(error @ ChainError::StorageUnavailable(_)) => {
+                                observer.observe_chain_unavailable(token_contract, &error);
+                            }
+                            Err(error) => return Err(error),
+                        }
                     }
                 }
-                Err(error @ ChainError::UnsafeClaimState(_)) => return Err(error),
-                _ => {}
+                Err(error) => {
+                    crate::telemetry::seller_external_call_failed(token_contract, "read", &error);
+                }
+                // A submitted claim already owns its bounded capacity. Keep reconciling it
+                // without changing the established delivery policy for an in-flight claim.
+                Ok(None) => {}
             }
             if deal_closed_observed(chain, token_contract, observer).await? {
                 return Ok(confirmed_claimed);
@@ -620,17 +684,16 @@ pub async fn drive_advance_with_observer(
                     Ok(Some(_))
                 )
             {
-                observer.observe_terminal(token_contract)?;
+                observe_terminal_with_recovery(token_contract, observer).await?;
                 return Ok(confirmed_claimed);
             }
             observer.observe_retry_after(token_contract, poll);
             tokio::time::sleep(poll).await;
         };
-        observer.observe(token_contract, state)?;
         if on_chain == claimed {
             observer.observe_retry_after(token_contract, poll);
             if wait_claim_or_closed(chain, token_contract, poll).await {
-                observer.observe_terminal(token_contract)?;
+                observe_terminal_with_recovery(token_contract, observer).await?;
                 return Ok(claimed);
             }
         }
@@ -646,20 +709,36 @@ pub async fn drive_advance_with_observer(
     // promotion must propagate so the ordinary seller never reports terminal success with a contestable tail.
     if needs_finalize && finalize_last_claim {
         tokio::time::sleep(windows.promote).await;
-        if let Err(error) = chain.finalize(token_contract).await {
+        let mut recovering_finalize = false;
+        loop {
             if deal_closed_observed(chain, token_contract, observer).await? {
                 return Ok(claimed);
             }
-            tracing::warn!(
-                event = "seller_finalize_pending_claim_failed",
-                token_contract = %token_contract_display,
-                claimed_tokens = claimed,
-                %error,
-                "the last claim stays contestable until finalize succeeds"
-            );
-            return Err(error);
+            if recovering_finalize {
+                let state = required_claim_state(chain, token_contract, observer).await?;
+                if state.tokens_final >= state.tokens_pending {
+                    break;
+                }
+            }
+            match chain.finalize(token_contract).await {
+                Ok(()) => break,
+                Err(error) => {
+                    if deal_closed_observed(chain, token_contract, observer).await? {
+                        return Ok(claimed);
+                    }
+                    crate::telemetry::seller_external_call_failed(
+                        token_contract,
+                        "finalize",
+                        &error,
+                    );
+                    recovering_finalize = true;
+                    observer.observe_chain_unavailable(token_contract, &error);
+                    tokio::time::sleep(ClaimConfirmationParams::canonical().poll_interval).await;
+                }
+            }
         }
     }
+
     Ok(claimed)
 }
 
@@ -698,18 +777,18 @@ async fn wait_for_claim_interval(
                 return Ok(());
             }
             // A pending claim waits for a usable clock without triggering gateway shutdown.
-            Err(_) if claim_retry_pending => ClaimConfirmationParams::canonical().poll_interval,
-            Err(error) if exhausted_transient_read(&error) => {
-                if observer.observe_chain_unavailable(token_contract, &error)
-                    == ChainUnavailableAction::Stop
-                {
-                    return Err(error);
-                }
+            Err(error) if claim_retry_pending => {
+                crate::telemetry::seller_external_call_failed(token_contract, "clock", &error);
                 ClaimConfirmationParams::canonical().poll_interval
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                crate::telemetry::seller_external_call_failed(token_contract, "clock", &error);
+                observer.observe_chain_unavailable(token_contract, &error);
+                ClaimConfirmationParams::canonical().poll_interval
+            }
         };
         if delay.is_zero() {
+            observer.observe_chain_available(token_contract);
             return Ok(());
         }
         observer.observe_retry_after(token_contract, delay);
@@ -739,7 +818,7 @@ async fn wait_for_delivery_or_close(
         wait_claim_or_closed(chain, token_contract, window).await
     };
     if closed {
-        observer.observe_terminal(token_contract)?;
+        observe_terminal_with_recovery(token_contract, observer).await?;
     }
     Ok(closed)
 }
@@ -774,6 +853,25 @@ async fn deal_closed(chain: &dyn ChainBackend, token_contract: &TokenContract) -
     }
 }
 
+async fn observe_terminal_with_recovery(
+    token_contract: &TokenContract,
+    observer: &dyn ClaimStateObserver,
+) -> Result<(), ChainError> {
+    loop {
+        match observer.observe_terminal(token_contract) {
+            Ok(()) => {
+                observer.observe_chain_available(token_contract);
+                return Ok(());
+            }
+            Err(error @ ChainError::StorageUnavailable(_)) => {
+                observer.observe_chain_unavailable(token_contract, &error);
+                tokio::time::sleep(ClaimConfirmationParams::canonical().poll_interval).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 async fn deal_closed_observed(
     chain: &dyn ChainBackend,
     token_contract: &TokenContract,
@@ -781,7 +879,7 @@ async fn deal_closed_observed(
 ) -> Result<bool, ChainError> {
     let closed = deal_closed(chain, token_contract).await;
     if closed {
-        observer.observe_terminal(token_contract)?;
+        observe_terminal_with_recovery(token_contract, observer).await?;
     }
     Ok(closed)
 }
@@ -792,9 +890,12 @@ pub(crate) use tests::exercise_claim_retry_metrics;
 #[cfg(test)]
 mod tests {
     use super::*;
+    include!("advance_2294_tests.rs");
+    include!("advance_2299_tests.rs");
     use dexdo_core::params::SELLER_TERMINAL_RECEIPT_TIMEOUT;
     use dexdo_core::{
-        LocalNote, Match, OfferListing, SellOffer, Settlement, StreamSnapshot, TICK_SIZE,
+        LocalNote, Match, OfferListing, SellOffer, Settlement, StreamSnapshot,
+        CHAIN_READ_EXHAUSTED_MESSAGE_PREFIX, TICK_SIZE,
     };
     use std::collections::VecDeque;
 
@@ -893,7 +994,7 @@ mod tests {
         let chain_unavailable =
             || ChainError::Transport(CHAIN_READ_EXHAUSTED_MESSAGE_PREFIX.into());
         backend.claim_failures.lock().unwrap().extend([
-            ChainError::Chain("claim not confirmed".into()),
+            ChainError::AmbiguousSubmit("claim not confirmed".into()),
             ChainError::AmbiguousSubmit("producer response lost".into()),
             ChainError::Transport("producer unavailable".into()),
         ]);
@@ -976,6 +1077,9 @@ mod tests {
         chain_started: Option<tokio::time::Instant>,
         clock_reads: std::sync::Mutex<VecDeque<Result<Option<u64>, ChainError>>>,
         confirmation_delay: Duration,
+        initial_reads: std::sync::Mutex<VecDeque<Result<Option<DealChainState>, ChainError>>>,
+        finalize_errors: std::sync::Mutex<VecDeque<ChainError>>,
+        probe_errors: std::sync::Mutex<VecDeque<(bool, ChainError)>>,
     }
     impl RecordingBackend {
         fn new() -> Self {
@@ -999,6 +1103,9 @@ mod tests {
                 chain_started: None,
                 clock_reads: std::sync::Mutex::default(),
                 confirmation_delay: Duration::ZERO,
+                initial_reads: std::sync::Mutex::default(),
+                finalize_errors: std::sync::Mutex::default(),
+                probe_errors: std::sync::Mutex::default(),
             }
         }
         fn resumed(tokens_final: u128, tokens_pending: u128) -> Self {
@@ -1022,6 +1129,9 @@ mod tests {
                 chain_started: None,
                 clock_reads: std::sync::Mutex::default(),
                 confirmation_delay: Duration::ZERO,
+                initial_reads: std::sync::Mutex::default(),
+                finalize_errors: std::sync::Mutex::default(),
+                probe_errors: std::sync::Mutex::default(),
             }
         }
         fn resyncing(on_chain: u128) -> Self {
@@ -1107,12 +1217,19 @@ mod tests {
         }
         async fn accept_probe(&self, _: &TokenContract) -> Result<(), ChainError> {
             self.accepts.fetch_add(1, Ordering::Relaxed);
+            let failure = self.probe_errors.lock().unwrap().pop_front();
+            if let Some((false, error)) = failure {
+                return Err(error);
+            }
             let mut state = self.state.lock().unwrap();
             state.probe_accepted = true;
             state.probe_tick = 0;
             state.tokens_final = TICK_SIZE;
             state.tokens_pending = TICK_SIZE;
-            Ok(())
+            match failure {
+                Some((_, error)) => Err(error),
+                None => Ok(()),
+            }
         }
 
         async fn observed_chain_timestamp(&self) -> Result<Option<u64>, ChainError> {
@@ -1176,6 +1293,9 @@ mod tests {
         }
         async fn finalize(&self, _: &TokenContract) -> Result<(), ChainError> {
             self.finalized.fetch_add(1, Ordering::Relaxed);
+            if let Some(error) = self.finalize_errors.lock().unwrap().pop_front() {
+                return Err(error);
+            }
             if self.fail_finalize.load(Ordering::Relaxed) {
                 if self.close_before_finalize_error.load(Ordering::Relaxed) {
                     self.closed.store(true, Ordering::Release);
@@ -1190,6 +1310,9 @@ mod tests {
             &self,
             _: &TokenContract,
         ) -> Result<Option<DealChainState>, ChainError> {
+            if let Some(read) = self.initial_reads.lock().unwrap().pop_front() {
+                return read;
+            }
             if self.closed.load(Ordering::Acquire) {
                 return Ok(None);
             }
@@ -1387,13 +1510,15 @@ mod tests {
         assert_eq!(state.tokens_final, 0);
     }
 
-    /// A failed final promotion with no authoritative terminal chain fact must remain a failed deal driver.
-    /// Returning the claimed cursor here would let the ordinary seller unregister while its newest claim is
-    /// still contestable.
-    #[tokio::test]
-    async fn drive_advance_propagates_finalize_error_without_terminal_chain_fact() {
-        let backend = RecordingBackend::failing_finalize();
-        let error = drive_advance(
+    /// A failed finalize retains the same claim until promotion succeeds.
+    #[tokio::test(start_paused = true)]
+    async fn issue_2299_finalize_retries_without_terminal_chain_fact() {
+        let backend = RecordingBackend::new();
+        backend.finalize_errors.lock().unwrap().extend([
+            ChainError::Contract("BAD_TOKEN".into()),
+            ChainError::Chain("finalize boom".into()),
+        ]);
+        let claimed = drive_advance(
             &backend,
             &"tc-finalize-boom".to_string(),
             &LocalNote::generate(),
@@ -1405,12 +1530,11 @@ mod tests {
             Arc::new(AtomicBool::new(true)),
         )
         .await
-        .expect_err("a non-terminal finalize failure must propagate");
-
-        assert!(error.to_string().contains("finalize boom"), "{error}");
-        assert_eq!(backend.finalized.load(Ordering::Relaxed), 1);
+        .unwrap();
+        assert_eq!(claimed, TICK_SIZE + 5);
+        assert_eq!(backend.finalized.load(Ordering::Relaxed), 3);
         let state = *backend.state.lock().unwrap();
-        assert_eq!(state.tokens_final, TICK_SIZE);
+        assert_eq!(state.tokens_final, TICK_SIZE + 5);
         assert_eq!(state.tokens_pending, TICK_SIZE + 5);
     }
 
@@ -1542,8 +1666,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn claim_replay_recovery_stops_for_unsafe_or_terminal_state() {
+    #[tokio::test(start_paused = true)]
+    async fn claim_replay_recovery_never_writes_without_validated_state() {
         for state in [
             Ok(Some(claim_state(true, TICK_SIZE, TICK_SIZE))),
             Ok(Some(claim_state(true, TICK_SIZE, 4 * TICK_SIZE))),
@@ -1555,6 +1679,7 @@ mod tests {
             let backend = RecordingBackend::resumed(TICK_SIZE, 2 * TICK_SIZE);
             *backend.replay_refusal.lock().unwrap() = Some(2 * TICK_SIZE);
             let terminal = matches!(state, Ok(None));
+            let unreadable = state.is_err();
             if !terminal {
                 backend.replay_reads.lock().unwrap().push_back(state);
             } else {
@@ -1564,10 +1689,12 @@ mod tests {
                     .store(1, Ordering::Relaxed);
             }
             let observer = RecordingStateObserver::default();
-            let result = drive_advance_with_observer(
+            let tc = "tc".to_owned();
+            let note = LocalNote::generate();
+            let drive = drive_advance_with_observer(
                 &backend,
-                &"tc".into(),
-                &LocalNote::generate(),
+                &tc,
+                &note,
                 instant(),
                 4,
                 TICK_SIZE as u64,
@@ -1575,8 +1702,26 @@ mod tests {
                 Arc::new(AtomicU64::new((3 * TICK_SIZE) as u64)),
                 Arc::new(AtomicBool::new(true)),
                 &observer,
-            )
-            .await;
+            );
+            tokio::pin!(drive);
+            if unreadable {
+                // An UnsafeClaimState read failure supplies no usable state. Retrying the read
+                // must not replay the claim or finalize against that failed read.
+                tokio::select! {
+                    result = &mut drive => panic!("unreadable claim state must retain recovery: {result:?}"),
+                    () = tokio::time::sleep(ClaimConfirmationParams::canonical().poll_interval / 2) => {},
+                }
+                assert_eq!(backend.attempts(), [3 * TICK_SIZE]);
+                assert!(backend.claims().is_empty());
+                assert_eq!(backend.finalized.load(Ordering::Relaxed), 0);
+                // The next successful read exposes the original valid on-chain high-water.
+                assert_eq!(drive.await.unwrap(), 3 * TICK_SIZE);
+                assert_eq!(backend.attempts(), [3 * TICK_SIZE; 2]);
+                assert_eq!(backend.claims(), [3 * TICK_SIZE]);
+                assert_eq!(backend.state.lock().unwrap().tokens_final, 3 * TICK_SIZE);
+                continue;
+            }
+            let result = drive.await;
 
             if terminal {
                 assert_eq!(result.unwrap(), 2 * TICK_SIZE);

@@ -46,6 +46,10 @@ pub struct OpenAiConfig {
     /// e.g. `Qwen/Qwen3-32B` for the slug `qwen/qwen3-32b`. The seller's served-model check reads
     /// them, so an operator who declared the provider's own spelling is not refused for it.
     pub identity_aliases: Vec<String>,
+    /// Seller-owned first streamed output deadline; health probes use their own budget.
+    pub first_output_timeout: std::time::Duration,
+    /// Seller-owned deadline for the complete non-streamed response, including headers.
+    pub response_timeout: std::time::Duration,
 }
 
 impl Default for OpenAiConfig {
@@ -56,6 +60,10 @@ impl Default for OpenAiConfig {
             frame_model: DEFAULT_MODEL.to_string(),
             api_key_env: API_KEY_ENV.to_string(),
             identity_aliases: Vec::new(),
+            first_output_timeout: std::time::Duration::from_secs(
+                dexdo_core::params::SELLER_PROVIDER_FIRST_OUTPUT_TIMEOUT_SECS.get(),
+            ),
+            response_timeout: dexdo_core::params::UPSTREAM_UNSTREAMED_RESPONSE_TIMEOUT,
         }
     }
 }
@@ -69,6 +77,10 @@ impl OpenAiConfig {
             frame_model: registry_frame_model.unwrap_or(&m.frame_model).to_string(),
             api_key_env: m.api_key_env.clone(),
             identity_aliases: m.identity_aliases.clone(),
+            first_output_timeout: std::time::Duration::from_secs(
+                dexdo_core::params::SELLER_PROVIDER_FIRST_OUTPUT_TIMEOUT_SECS.get(),
+            ),
+            response_timeout: dexdo_core::params::UPSTREAM_UNSTREAMED_RESPONSE_TIMEOUT,
         }
     }
 }
@@ -101,10 +113,13 @@ pub(super) async fn run_for_market(
     let Some(key) = api_key(&cfg.api_key_env) else {
         let _ = send_event(
             &tx,
-            Err(Status::failed_precondition(format!(
-                "real upstream key absent ({})",
-                cfg.api_key_env
-            ))),
+            Err(crate::proxy_status::seller_error(
+                Status::failed_precondition(format!(
+                    "real upstream key absent ({})",
+                    cfg.api_key_env
+                )),
+                "proxy_configuration_error",
+            )),
         )
         .await;
         return;
@@ -119,6 +134,8 @@ pub(super) async fn run_for_market(
         credentials: vec![("authorization", format!("Bearer {key}"))],
         request,
         served_model: Some(&check),
+        first_output_timeout: cfg.first_output_timeout,
+        response_timeout: cfg.response_timeout,
     };
     if let Err(status) = forward(call, &tx).await {
         let _ = send_event(&tx, Err(status)).await;
@@ -546,6 +563,7 @@ mod tests {
             // mutating process-global environment while other tests run.
             api_key_env: "PATH".to_string(),
             identity_aliases: Vec::new(),
+            ..Default::default()
         }
     }
 

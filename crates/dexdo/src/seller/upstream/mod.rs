@@ -13,6 +13,9 @@ pub(crate) mod meter;
 pub mod mock;
 pub mod openai;
 
+#[cfg(test)]
+mod first_output_2297_tests;
+
 use crate::api_format::{ApiFormat, RequestBody};
 use anyhow::{bail, Result};
 use dexdo_core::params::{
@@ -281,8 +284,22 @@ impl UpstreamConfig {
         let (model, backend) = self.metric_labels();
         let run = crate::telemetry::request(model, "probe", backend, async {
             match self {
-                Self::OpenAi(cfg) => openai::run_for_market(cfg, market, &request, tx).await,
-                Self::Anthropic(cfg) => anthropic::run(cfg, &request, tx).await,
+                Self::OpenAi(cfg) => {
+                    let cfg = openai::OpenAiConfig {
+                        first_output_timeout: dexdo_core::params::SellerLivenessParams::canonical()
+                            .health_cycle_timeout,
+                        ..cfg.clone()
+                    };
+                    openai::run_for_market(&cfg, market, &request, tx).await;
+                }
+                Self::Anthropic(cfg) => {
+                    let cfg = anthropic::AnthropicConfig {
+                        first_output_timeout: dexdo_core::params::SellerLivenessParams::canonical()
+                            .health_cycle_timeout,
+                        ..cfg.clone()
+                    };
+                    anthropic::run(&cfg, &request, tx).await;
+                }
                 Self::Mock | Self::MockWithClaimedModel(_) | Self::MockScammer => {
                     unreachable!("mock upstreams return above")
                 }
@@ -323,6 +340,19 @@ impl UpstreamConfig {
                             || Status::unavailable(format!("upstream HTTP {}", head.status)),
                             forward::http_failure,
                         );
+                    let mut status = status;
+                    if let Some(value) = head
+                        .headers
+                        .iter()
+                        .find(|header| header.name.eq_ignore_ascii_case(crate::proxy_status::NAME))
+                        .and_then(|header| {
+                            tonic::metadata::MetadataValue::try_from(header.value.as_slice()).ok()
+                        })
+                    {
+                        status
+                            .metadata_mut()
+                            .insert(crate::proxy_status::NAME, value);
+                    }
                     return Err(readiness_failure(status, requirements));
                 }
                 Ok(UpstreamEvent::Head(_)) => {}
@@ -444,7 +474,7 @@ mod tests {
         assert_eq!(UPSTREAM_RESPONSE_BODY_MAX_BYTES, 32 * 1024 * 1024);
         assert_eq!(
             UPSTREAM_UNSTREAMED_RESPONSE_TIMEOUT,
-            std::time::Duration::from_secs(180)
+            std::time::Duration::from_secs(600)
         );
 
         let production = |source: &'static str| {
@@ -475,7 +505,10 @@ mod tests {
         assert!(!gateway.contains("mpsc::channel(16)"));
         let forward = production(include_str!("forward.rs"));
         assert!(forward.contains("UPSTREAM_RESPONSE_BODY_MAX_BYTES"));
-        assert!(forward.contains("UPSTREAM_UNSTREAMED_RESPONSE_TIMEOUT"));
+        assert!(forward.contains("call.response_timeout"));
+        for config in [include_str!("openai.rs"), include_str!("anthropic.rs")] {
+            assert!(production(config).contains("UPSTREAM_UNSTREAMED_RESPONSE_TIMEOUT"));
+        }
         assert!(production(include_str!("../../api_format.rs"))
             .contains("UPSTREAM_SSE_FRAME_MAX_BYTES"));
     }

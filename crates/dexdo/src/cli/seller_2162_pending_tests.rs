@@ -248,17 +248,12 @@ mod issue_2162 {
             std::fs::read(&first).unwrap(),
             std::fs::read(&second).unwrap(),
         ];
-        let error = reconcile_for_note(root.path(), &manifest)
-            .await
-            .unwrap_err();
-        let rendered = format!("{error:#}");
-        assert!(rendered.contains(second.to_str().unwrap()), "{rendered}");
-        assert!(rendered.contains(&"2".repeat(64)), "{rendered}");
-        assert!(rendered.contains("proxy route missing"), "{rendered}");
-        assert_eq!(
-            server.requests.lock().unwrap().len(),
-            1 + dexdo_core::params::TRANSIENT_READ_ATTEMPTS
-        );
+        let pending = reconcile_for_note(root.path(), &manifest);
+        tokio::pin!(pending);
+        tokio::select! {
+            result = &mut pending => panic!("external failure ended reconciliation: {result:?}"),
+            _ = async { while server.requests.lock().unwrap().len() <= 1 + dexdo_core::params::TRANSIENT_READ_ATTEMPTS { tokio::time::sleep(std::time::Duration::from_millis(1)).await; } } => {},
+        }
         assert_eq!(
             [
                 std::fs::read(first).unwrap(),
@@ -275,18 +270,26 @@ mod issue_2162 {
         let manifest = contracts(root.path(), &server.endpoint);
         let path = pending(root.path(), '1');
         let before = std::fs::read(&path).unwrap();
-        let error = reconcile_for_note(root.path(), &manifest)
-            .await
-            .unwrap_err();
-        let rendered = format!("{error:#}");
-        assert!(rendered.contains(path.to_str().unwrap()), "{rendered}");
-        assert!(rendered.contains(&"1".repeat(64)), "{rendered}");
-        assert!(rendered.contains("error sending request"), "{rendered}");
-        assert_eq!(
-            server.requests.lock().unwrap().len(),
-            dexdo_core::params::TRANSIENT_READ_ATTEMPTS
-        );
+        let pending = reconcile_for_note(root.path(), &manifest);
+        tokio::pin!(pending);
+        tokio::select! {
+            result = &mut pending => panic!("network failure ended reconciliation: {result:?}"),
+            _ = async { while server.requests.lock().unwrap().len() <= dexdo_core::params::TRANSIENT_READ_ATTEMPTS { tokio::time::sleep(std::time::Duration::from_millis(1)).await; } } => {},
+        }
         assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn issue_2299_pending_provision_recovers_after_inner_budget_exhaustion() {
+        let mut replies = vec![Some((403, "BAD_TOKEN".into())); dexdo_core::params::TRANSIENT_READ_ATTEMPTS + 1];
+        replies.push(found('1'));
+        let server = account_server(replies).await;
+        let root = tempfile::tempdir().unwrap();
+        let manifest = contracts(root.path(), &server.endpoint);
+        let path = pending(root.path(), '1');
+        reconcile_for_note(root.path(), &manifest).await.unwrap();
+        assert!(!deals::load_deal_record(&path).unwrap().provision_pending);
+        assert!(server.requests.lock().unwrap().len() > dexdo_core::params::TRANSIENT_READ_ATTEMPTS);
     }
 
     #[tokio::test]
@@ -425,7 +428,16 @@ mod issue_2162 {
             ];
             let args = startup_args(root.path());
             let pool = startup_pool(root.path());
-            let error = run_seller_from_pool(args, None, Some(&pool)).await.unwrap_err();
+            let startup = run_seller_from_pool(args, None, Some(&pool));
+            tokio::pin!(startup);
+            let error = if success { startup.await.unwrap_err() } else {
+                tokio::select! {
+                    result = &mut startup => panic!("outage ended startup: {result:?}"),
+                    _ = async { while server.requests.lock().unwrap().len() <= 1 + dexdo_core::params::TRANSIENT_READ_ATTEMPTS { tokio::time::sleep(std::time::Duration::from_millis(1)).await; } } => {},
+                }
+                assert_eq!([std::fs::read(&first).unwrap(), std::fs::read(&second).unwrap()], before);
+                continue;
+            };
             let rendered = format!("{error:#}");
             if success {
                 assert!(rendered.contains("missing-models.json"), "{rendered}");

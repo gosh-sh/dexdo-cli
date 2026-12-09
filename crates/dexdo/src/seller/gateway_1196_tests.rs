@@ -130,29 +130,33 @@ fn instant_windows() -> AdvanceWindows {
 
 async fn fail_required_read(state: Arc<GatewayState>, failure: ReadFailure) {
     let delivery = state.delivery(TC);
-    let result = drive_advance_with_observer(
-        &RequiredReadFailure {
-            failure,
-            replay_posts: None,
-        },
-        &TC.to_string(),
-        &LocalNote::generate(),
+    let backend = RequiredReadFailure {
+        failure,
+        replay_posts: None,
+    };
+    let tc = TC.to_string();
+    let note = LocalNote::generate();
+    let observer = GatewayAvailabilityObserver {
+        state,
+        claim_retry: None,
+    };
+    let drive = drive_advance_with_observer(
+        &backend,
+        &tc,
+        &note,
         instant_windows(),
         2,
         TICK_SIZE as u64,
         true,
         delivery.count,
         delivery.done,
-        &GatewayAvailabilityObserver {
-            state,
-            claim_retry: None,
-        },
-    )
-    .await;
-    assert!(
-        result.is_err(),
-        "the required read failure still propagates"
+        &observer,
     );
+    tokio::pin!(drive);
+    tokio::select! {
+        result = &mut drive => panic!("required read recovery must remain supervised: {result:?}"),
+        () = tokio::time::sleep(dexdo_core::params::ClaimConfirmationParams::canonical().poll_interval / 10) => {}
+    }
 }
 
 fn chunk(text: &str) -> UpstreamEvent {
@@ -190,7 +194,7 @@ async fn controlled_relay(
         buyer_tx,
         delivery,
         None,
-        Some(unavailable),
+        Some((token_contract.to_string(), unavailable)),
         u64::MAX,
         None,
     ));
@@ -213,7 +217,6 @@ async fn exhausted_read_budget_stop_terminates_inflight_stream_as_buyer_error() 
 
     fail_required_read(state, ReadFailure::ExhaustedBudget).await;
     drop(up_tx);
-    drop(other_up_tx);
 
     let status = buyer_rx
         .recv()
@@ -230,14 +233,25 @@ async fn exhausted_read_budget_stop_terminates_inflight_stream_as_buyer_error() 
     assert!(buyer_rx.recv().await.is_none());
     relay.await.unwrap();
 
-    let other_status = other_buyer_rx
+    assert!(
+        !other_relay.is_finished(),
+        "an unrelated deal must remain available"
+    );
+    // A single deal's unavailable required read does not invalidate another deal's accounting.
+    other_up_tx
+        .send(Ok(UpstreamEvent::Usage(
+            BillingUsage::new(0, 1, None).unwrap(),
+        )))
+        .await
+        .unwrap();
+    drop(other_up_tx);
+    assert!(other_buyer_rx
         .recv()
         .await
-        .expect("stop must terminate every in-flight seller stream")
-        .expect_err("another open deal must receive the same explicit status");
-    assert!(other_status
-        .message()
-        .starts_with("SELLER_CHAIN_UNAVAILABLE"));
+        .unwrap()
+        .unwrap()
+        .usage
+        .is_some());
     assert!(other_buyer_rx.recv().await.is_none());
     other_relay.await.unwrap();
 }
@@ -541,4 +555,95 @@ async fn chain_unavailable_refusal_stays_distinct_from_capacity_auth_and_upstrea
     assert!(!upstream_status
         .message()
         .starts_with("SELLER_CHAIN_UNAVAILABLE"));
+}
+
+#[test]
+fn issue_2294_one_recovered_driver_cannot_clear_another_pause() {
+    let state = GatewayState::new();
+    state.pause_deal(TC, "claim");
+    state.pause_deal(TC, "subscription");
+    assert!(state.deal_unavailable(TC));
+    assert!(!state.deal_unavailable("other-paid-deal"));
+    state.resume_deal(TC, "claim");
+    assert!(state.deal_unavailable(TC));
+    state.resume_deal(TC, "subscription");
+    assert!(!state.deal_unavailable(TC));
+    state.set_chain_unavailable_action(ChainUnavailableAction::KeepServing);
+    state.pause_deal(TC, "storage");
+    assert!(
+        state.deal_unavailable(TC),
+        "storage safety is independent of chain policy"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn issue_2294_gateway_retries_only_the_validated_bill_after_storage_recovers() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = Arc::new(GatewayState::with_upstream_and_deals_dir(
+        UpstreamConfig::Mock,
+        directory.path().into(),
+    ));
+    let tc = format!("0:{}", "a".repeat(64));
+    state
+        .register_stream(
+            &tc,
+            LocalNote::generate().pubkey(),
+            1,
+            open_state(TICK_SIZE),
+            ordinary_shape(),
+        )
+        .unwrap();
+    let reservation = state
+        .capacity
+        .admit_shared(
+            &tc,
+            100,
+            dexdo_core::params::SELLER_MAX_CONCURRENT_REQUESTS_PER_DEAL,
+        )
+        .unwrap();
+    let delivery = state.delivery(&tc);
+    crate::seller::capacity::inject_storage_failure(directory.path(), &tc, true);
+    let (up_tx, up_rx) = mpsc::channel(4);
+    let (tx, mut rx) = mpsc::channel(4);
+    let relay = tokio::spawn(relay_counting_with_chain_availability(
+        up_rx,
+        tx,
+        CapacityDeliveryRecorder {
+            reservation,
+            delivery: delivery.clone(),
+        },
+        None,
+        Some((tc.clone(), state.subscribe_chain_unavailable())),
+        100,
+        None,
+    ));
+    up_tx.send(Ok(head())).await.unwrap();
+    up_tx.send(Ok(chunk("answer"))).await.unwrap();
+    up_tx
+        .send(Ok(UpstreamEvent::Usage(
+            BillingUsage::new(0, 7, None).unwrap(),
+        )))
+        .await
+        .unwrap();
+    drop(up_tx);
+    assert!(rx.recv().await.unwrap().unwrap().head.is_some());
+    assert_eq!(text(rx.recv().await.unwrap().unwrap()), "answer");
+    let bill = rx.recv().await.unwrap().unwrap().usage.unwrap();
+    assert_eq!(bill.charged_tokens, Some(7));
+    assert_eq!(bill.cumulative_billable_tokens, Some(TICK_SIZE as u64 + 7));
+    assert!(rx.recv().await.is_none());
+    relay.await.unwrap();
+    assert_eq!(delivery.count.load(Ordering::Acquire), TICK_SIZE as u64 + 7);
+    assert_eq!(state.capacity.active_shared_requests(&tc), 0);
+}
+
+#[test]
+fn issue_2294_confirmed_terminal_clears_only_its_own_role_pauses() {
+    let state = GatewayState::new();
+    state.pause_deal(TC, "claim");
+    state.pause_deal(TC, "subscription");
+    state.pause_deal("0:healthy-other", "setup");
+    state.mark_deal_terminal(TC).unwrap();
+    assert!(!state.deal_unavailable(TC));
+    assert!(state.deal_unavailable("0:healthy-other"));
 }

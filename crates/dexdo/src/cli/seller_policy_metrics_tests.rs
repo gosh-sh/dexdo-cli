@@ -14,7 +14,21 @@ use tokio_stream::wrappers::TcpListenerStream;
 
 struct DisputeChain {
     disputed: bool,
-    release_ok: bool,
+    failures: std::sync::atomic::AtomicU64,
+    calls: std::sync::atomic::AtomicU64,
+    receipt_failures: std::sync::atomic::AtomicU64,
+    applied_reply_lost: bool,
+}
+impl DisputeChain {
+    fn new(disputed: bool, failures: u64, applied_reply_lost: bool) -> Self {
+        Self {
+            disputed,
+            failures: failures.into(),
+            calls: 0.into(),
+            receipt_failures: 0.into(),
+            applied_reply_lost,
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -37,14 +51,45 @@ impl ChainBackend for DisputeChain {
         }))
     }
     async fn release_dispute(&self, _: &TokenContract) -> Result<Settlement, ChainError> {
-        if self.release_ok {
-            Ok(Settlement::AmicableSplit {
-                to_seller_ticks: 0,
-                to_buyer_refund: 0,
-            })
-        } else {
-            Err(ChainError::Transport("release is unconfirmed".into()))
+        use std::sync::atomic::Ordering;
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self
+            .failures
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(ChainError::Contract("BAD_TOKEN release unconfirmed".into()));
         }
+        Ok(Settlement::AmicableSplit {
+            to_seller_ticks: 0,
+            to_buyer_refund: 0,
+        })
+    }
+    async fn terminal_settlement(
+        &self,
+        _: &TokenContract,
+    ) -> Result<Option<DealTerminalSettlement>, ChainError> {
+        use std::sync::atomic::Ordering;
+        if self
+            .receipt_failures
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            assert_eq!(
+                self.calls.load(Ordering::SeqCst),
+                1,
+                "unproven state must prevent another release"
+            );
+            return Err(ChainError::Contract("NOT_BLOCK_PRODUCER".into()));
+        }
+        Ok(
+            (self.applied_reply_lost && self.calls.load(std::sync::atomic::Ordering::SeqCst) > 0)
+                .then_some(DealTerminalSettlement::DisputeResolved {
+                    to_seller: 0,
+                    refund_to_buyer: 0,
+                    released: true,
+                }),
+        )
     }
     async fn discover_offers(&self) -> Result<Vec<OfferListing>, ChainError> {
         unreachable!()
@@ -298,18 +343,7 @@ async fn confirmed_dispute_release_clears_only_its_deal_in_both_paths() {
         dexdo::telemetry::register(&tc, &model);
         dexdo::telemetry::deal_in_progress(&tc, &model);
         exported_deals(&mut received, &model, 1).await;
-        let failed = DisputeChain {
-            disputed: true,
-            release_ok: false,
-        };
-        assert!(apply_seller_dispute_policy(&failed, &tc, &policy, reason)
-            .await
-            .is_err());
-        exported_deals(&mut received, &model, 1).await;
-        let clean = DisputeChain {
-            disputed: true,
-            release_ok: true,
-        };
+        let clean = DisputeChain::new(true, 0, false);
         policy.dispute_against_me = policy::SellerDisputeAgainstMeAction::Hold;
         assert!(apply_seller_dispute_policy(&clean, &tc, &policy, reason)
             .await
@@ -317,10 +351,7 @@ async fn confirmed_dispute_release_clears_only_its_deal_in_both_paths() {
         exported_deals(&mut received, &model, 1).await;
         policy.dispute_against_me = policy::SellerDisputeAgainstMeAction::ReleaseIfClean;
         assert!(!apply_seller_dispute_policy(
-            &DisputeChain {
-                disputed: false,
-                release_ok: true
-            },
+            &DisputeChain::new(false, 0, false),
             &tc,
             &policy,
             reason
@@ -328,9 +359,19 @@ async fn confirmed_dispute_release_clears_only_its_deal_in_both_paths() {
         .await
         .unwrap());
         exported_deals(&mut received, &model, 1).await;
-        assert!(apply_seller_dispute_policy(&clean, &tc, &policy, reason)
-            .await
-            .unwrap());
+        let recovering = DisputeChain::new(true, 2, false);
+        recovering
+            .receipt_failures
+            .store(2, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            apply_seller_dispute_policy(&recovering, &tc, &policy, reason)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            recovering.calls.load(std::sync::atomic::Ordering::SeqCst),
+            3
+        );
         exported_deals(&mut received, &model, 0).await;
         dexdo::telemetry::deal_in_progress(&other, &model);
         assert!(apply_seller_dispute_policy(&clean, &tc, &policy, reason)
@@ -340,7 +381,113 @@ async fn confirmed_dispute_release_clears_only_its_deal_in_both_paths() {
         dexdo::telemetry::deal_settled(&other);
         exported_deals(&mut received, &model, 0).await;
     }
+    crate::cli::seller::exercise_2299_read_retry_metrics().await;
+    dexdo::telemetry::register("", "cli-read-retry-2299");
+    crate::cli::commands::seller_preflight_tests::exercise_default_seller_registry().await;
+    crate::cli::commands::seller_preflight_tests::exercise_seller_doctor().await;
+    // The global provider exports the actual handover/restore/expiry retry catches.
+    let expected = [
+        ("handover", 4),
+        ("restore", 2),
+        ("preflight", 2),
+        ("registry", 3),
+        ("doctor", 2),
+        ("expiry_read", 2),
+        ("expire", 1),
+    ];
+    let deadline = tokio::time::Instant::now() + dexdo_core::params::SELLER_METRICS_EXPORT_TIMEOUT;
+    loop {
+        let snapshot = tokio::time::timeout_at(deadline, received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let points: Vec<_> = snapshot
+            .resource_metrics
+            .iter()
+            .flat_map(|r| &r.scope_metrics)
+            .flat_map(|s| &s.metrics)
+            .filter(|m| m.name == "dexdo.seller.external.call.errors")
+            .filter_map(|m| match &m.data {
+                Some(metric::Data::Sum(sum)) => Some(&sum.data_points),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let label = |point: &opentelemetry_proto::tonic::metrics::v1::NumberDataPoint,
+                     key: &str| {
+            point
+                .attributes
+                .iter()
+                .find(|a| a.key == key)
+                .and_then(|a| a.value.as_ref())
+                .and_then(|v| v.value.as_ref())
+                .and_then(|v| match v {
+                    any_value::Value::StringValue(v) => Some(v.clone()),
+                    _ => None,
+                })
+        };
+        let values = |model: &str, operation: &str| {
+            points
+                .iter()
+                .filter(|p| {
+                    label(p, "model").as_deref() == Some(model)
+                        && label(p, "operation").as_deref() == Some(operation)
+                })
+                .map(|p| match p.value {
+                    Some(number_data_point::Value::AsInt(n)) => n,
+                    _ => 0,
+                })
+                .sum::<i64>()
+        };
+        if expected
+            .iter()
+            .all(|(operation, n)| values("cli-read-retry-2299", operation) == *n)
+        {
+            for reason in ["pre-advance", "advance-error"] {
+                assert_eq!(
+                    values(&format!("dispute-metrics-{reason}"), "release_dispute"),
+                    2
+                );
+                assert_eq!(
+                    values(&format!("dispute-metrics-{reason}"), "release_read"),
+                    2
+                );
+            }
+            for point in points {
+                assert!(point
+                    .attributes
+                    .iter()
+                    .all(|a| matches!(a.key.as_str(), "model" | "operation")));
+                assert!(!format!("{point:?}").contains("SECRET"));
+            }
+            break;
+        }
+    }
     session.shutdown().await;
     let _ = stop.send(());
     server.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn issue_2299_release_reconciles_applied_reply_loss_and_hold_never_submits() {
+    let mut policy = policy::SellerRuntimePolicy {
+        after_deal_done: policy::SellerAfterDealDoneAction::Retire,
+        buyer_no_show: policy::SellerBuyerNoShowAction::RetireGateway,
+        dispute_against_me: policy::SellerDisputeAgainstMeAction::Hold,
+        max_open_deals: 1,
+    };
+    let chain = DisputeChain::new(true, 1, true);
+    assert!(
+        apply_seller_dispute_policy(&chain, &"tc".into(), &policy, "test")
+            .await
+            .is_err()
+    );
+    assert_eq!(chain.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    policy.dispute_against_me = policy::SellerDisputeAgainstMeAction::ReleaseIfClean;
+    assert!(
+        apply_seller_dispute_policy(&chain, &"tc".into(), &policy, "test")
+            .await
+            .unwrap()
+    );
+    assert_eq!(chain.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

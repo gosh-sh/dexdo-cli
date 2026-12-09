@@ -1729,13 +1729,15 @@ pub(crate) async fn preload_model_registry_policy_with_endpoint(
     let Some(policy) = policy else {
         return Ok(());
     };
-    ChainModelRegistryReader::from_manifest_with_endpoint(
+    let reader = ChainModelRegistryReader::from_manifest_with_endpoint(
         contracts,
         endpoint,
         policy.required_address(role)?,
-    )?
-    .read_account_once()
-    .await
+    )?;
+    match role {
+        RegistryRole::Seller => reader.read_seller_account_once().await,
+        RegistryRole::Buyer => reader.read_account_once().await,
+    }
 }
 
 pub(crate) async fn preload_default_model_registry(contracts: &std::path::Path) -> Result<()> {
@@ -1749,6 +1751,16 @@ pub(crate) async fn preload_default_model_registry_with_endpoint(
     let registry_address = default_model_registry_address(contracts)?;
     ChainModelRegistryReader::from_manifest_with_endpoint(contracts, endpoint, &registry_address)?
         .read_account_once()
+        .await
+}
+
+pub(crate) async fn preload_seller_default_model_registry(
+    contracts: &std::path::Path,
+    endpoint: Option<&str>,
+) -> Result<()> {
+    let address = default_model_registry_address(contracts)?;
+    ChainModelRegistryReader::from_manifest_with_endpoint(contracts, endpoint, &address)?
+        .read_seller_account_once()
         .await
 }
 
@@ -3048,6 +3060,24 @@ pub(crate) async fn chain_doctor_preflight(
     market: Option<&std::path::Path>,
 ) -> Result<()> {
     chain_doctor_preflight_with_endpoint(contracts, None, market).await
+}
+
+pub(crate) async fn seller_chain_doctor_preflight(
+    contracts: &std::path::Path,
+    market: Option<&std::path::Path>,
+) -> Result<()> {
+    let deployed = dexdo_core::Deployed::load(contracts)?;
+    let endpoint = manifest_preflight_endpoint(&deployed, None)?;
+    let market = market.map(load_market).transpose()?;
+    let chain = dexdo_core::RealChainBackend::connect_with_endpoint(contracts, Some(&endpoint))?;
+    let report = dexdo::seller::retry_seller_read_operation("", "doctor", || {
+        chain.doctor_for_seller(market.as_ref())
+    })
+    .await?;
+    if !report.is_ok() {
+        bail!("{}", render_chain_doctor_preflight_report(&report));
+    }
+    Ok(())
 }
 
 pub(crate) async fn chain_doctor_preflight_with_endpoint(
@@ -4897,3 +4927,7 @@ mod printed_command_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "commands_2299_preflight_tests.rs"]
+pub(crate) mod seller_preflight_tests;

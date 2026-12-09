@@ -1,0 +1,174 @@
+---
+# Everything this host must state before a single file is copied. Failing here
+# costs nothing; failing three tasks later leaves a half-configured gateway.
+
+- name: Assert the required variables are set
+  ansible.builtin.assert:
+    that:
+      - seller_gateway_served_model | default('', true) | length > 0
+      - seller_gateway_frame_model | default('', true) | length > 0
+      # Asserted, not merely defaulted: an empty value would render a .env
+      # with no key and overwrite a working one on the box.
+      - seller_gateway_upstream_api_key | default('', true) | length > 0
+    fail_msg: >-
+      seller_gateway_served_model, seller_gateway_frame_model and
+      seller_gateway_upstream_api_key are required.
+      served_model is what the upstream calls itself in /v1/models;
+      frame_model is the on-chain name and must match the market exactly --
+      it is hashed into the contract; the api key is how the gateway reaches
+      the model and belongs in a vaulted file, never here in plain text.
+    quiet: true
+
+# Asserted before anything spends: provisioning N offers into a policy that
+# admits fewer, or under one fixed nonce, would deploy some of them and then be
+# refused, with the deployed ones already paid for.
+- name: Assert the offer count fits the policy and the nonce
+  ansible.builtin.assert:
+    that:
+      - seller_gateway_offer_count | int >= 1
+      - seller_gateway_offer_count | int <= seller_gateway_max_open_deals | int
+      - seller_gateway_offer_count | int == 1 or seller_gateway_nonce | string == 'auto'
+      - seller_gateway_all_or_none | string in ['0', '1']
+    fail_msg: >-
+      seller_gateway_offer_count must be at least 1 and no greater than
+      seller_gateway_max_open_deals ({{ seller_gateway_max_open_deals }});
+      above 1 it needs seller_gateway_nonce: auto, because every offer is its
+      own TokenContract and needs a fresh nonce. seller_gateway_all_or_none is 0 or 1.
+- name: Assert per-deal request concurrency is positive
+  ansible.builtin.assert:
+    that:
+      - >-
+        seller_gateway_max_concurrent_requests_per_deal | string is match('^[1-9][0-9]*$')
+    fail_msg: >-
+      seller_gateway_max_concurrent_requests_per_deal must be a positive integer.
+    quiet: true
+
+- name: Assert automatic replenishment is explicitly configured for one AON offer
+  ansible.builtin.assert:
+    that:
+      - seller_gateway_auto_replenish | string in ['0', '1']
+      - >-
+        seller_gateway_auto_replenish | string == '0' or
+        (seller_gateway_offer_count | string == '1' and
+         seller_gateway_all_or_none | string == '1' and
+         seller_gateway_subscription | string == '0' and
+         seller_gateway_max_ticks | int >= 2 and
+         seller_gateway_nonce | string == 'auto')
+    fail_msg: >-
+      seller_gateway_auto_replenish is 0 (default) or 1. When enabled it requires
+      offer_count=1, all_or_none=1, subscription=0, max_ticks>=2 and nonce=auto.
+    quiet: true
+
+- name: Assert the optional collection note is a system PrivateNote
+  ansible.builtin.assert:
+    that:
+      - >-
+        seller_gateway_profit_note_addr | length == 0 or
+        (seller_gateway_auto_replenish | string == '1' and
+         seller_gateway_profit_note_addr is match('^0{63}4::[0-9a-fA-F]{64}$'))
+    fail_msg: >-
+      seller_gateway_profit_note_addr must be empty or a canonical system-DApp-4
+      PrivateNote address with seller_gateway_auto_replenish=1. It must differ
+      from the seller note; server.sh checks that before any transfer.
+    quiet: true
+
+- name: Assert the supervisord program name is safe
+  ansible.builtin.assert:
+    that:
+      - seller_gateway_supervisor_program is match('^[A-Za-z0-9_-]+$')
+    fail_msg: >-
+      seller_gateway_supervisor_program must contain only letters, digits,
+      underscores and hyphens. Set an explicit name if the inventory alias
+      contains other characters.
+    quiet: true
+
+- name: Assert the CLI source is supported
+  ansible.builtin.assert:
+    that:
+      - seller_gateway_cli_source in ['local', 'release']
+    fail_msg: "seller_gateway_cli_source must be local or release."
+    quiet: true
+
+- name: Assert the release is named
+  ansible.builtin.assert:
+    that:
+      - >-
+        seller_gateway_dexdo_version == 'latest' or
+        seller_gateway_dexdo_version is match('^v?[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z.-]+)?$')
+    fail_msg: >-
+      Set seller_gateway_dexdo_version to the release tag of this Ansible kit.
+      Use latest only to explicitly request a rolling binary version.
+    quiet: true
+  when: seller_gateway_cli_source == 'release'
+
+- name: Assert local artifact paths are set
+  ansible.builtin.assert:
+    that:
+      - seller_gateway_dexdo_bin | default('', true) | length > 0
+      - seller_gateway_manifest_file | default('', true) | length > 0
+    fail_msg: >-
+      seller_gateway_dexdo_bin and seller_gateway_manifest_file must name
+      local files on the Ansible controller. The binary must match the target
+      host's OS and architecture; the manifest must match seller_gateway_network.
+    quiet: true
+  when: seller_gateway_cli_source == 'local'
+
+- name: Check local artifacts before uploading configuration
+  ansible.builtin.stat:
+    path: "{{ item | expanduser }}"
+    get_checksum: false
+    get_mime: false
+  loop:
+    - "{{ seller_gateway_dexdo_bin if seller_gateway_cli_source == 'local' else '' }}"
+    - "{{ seller_gateway_manifest_file }}"
+  when: item | length > 0
+  delegate_to: localhost
+  register: _sg_local_artifacts
+
+- name: Assert local artifacts are readable files
+  ansible.builtin.assert:
+    that:
+      - item.stat.isreg | default(false)
+      - item.stat.readable | default(false)
+    fail_msg: "Local artifact is missing or not a readable file: {{ item.item }}"
+    quiet: true
+  when: not (item.skipped | default(false))
+  loop: "{{ _sg_local_artifacts.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+# What server.sh's check_tools used to verify at install time, moved here so
+# it fails before anything is uploaded. python3 parses state, ss reads the
+# gateway port, openssl produces the certificate fingerprint a buyer pins,
+# curl discovers the public address when the provider does not put it in the
+# environment.
+- name: Check the tools the gateway needs on this host
+  ansible.builtin.shell:
+    cmd: 'for t in python3 sed awk grep ss openssl curl; do command -v "$t" >/dev/null 2>&1 || echo "$t"; done'
+  register: _sg_tools
+  changed_when: false
+  check_mode: false
+
+- name: Fail when a required tool is missing
+  ansible.builtin.fail:
+    msg: >-
+      missing on {{ inventory_hostname }}: {{ _sg_tools.stdout_lines | join(', ') }}.
+      The `base` role installs these; this host was probably never prepared,
+      or it is in gateway_extra while its primary name was never run.
+  when: _sg_tools.stdout_lines | length > 0
+
+- name: Assert optional TC gas maintenance settings
+  ansible.builtin.assert:
+    that:
+      - seller_gateway_auto_topup | string in ['0', '1']
+      - >-
+        seller_gateway_auto_topup | string == '0' or
+        (seller_gateway_auto_topup_interval_seconds | string is match('^[1-9][0-9]*$') and
+         seller_gateway_auto_topup_threshold_shell | string is match('^[0-9]+(\.[0-9]{1,9})?$') and
+         seller_gateway_auto_topup_threshold_shell | float > 0 and
+         seller_gateway_auto_topup_note_reserve_shell | string is match('^[0-9]+(\.[0-9]{1,9})?$') and
+         seller_gateway_tvm_sdk_version is match('^[0-9][0-9A-Za-z._-]*$'))
+    fail_msg: >-
+      TC auto-topup requires an explicit positive TC threshold and nonnegative note gas reserve in SHELL,
+      a positive interval in seconds and a pinned SDK version without a leading v.
+    quiet: true

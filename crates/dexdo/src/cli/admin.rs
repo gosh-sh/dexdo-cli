@@ -81,20 +81,27 @@ pub(crate) async fn ensure_model_resolves(
     // and the refusal names the offending token instead of the generic "does not resolve" the
     // registry read would otherwise have produced for the same name.
     ensure_model_flags_are_canonical(caller, requested_model, allow_unverified_model)?;
-    let resolved = resolve_registry_content_identity(
-        RegistryRole::Seller,
-        contracts,
-        endpoint,
-        requested_model,
-        // The operator already said "go on". `model_resolution_result` below
-        // turns this Err into a warning when the flag is set, so a suggestion list computed here
-        // is built for a refusal that will not happen. The warning still reports the fact.
-        if allow_unverified_model {
-            RegistrySuggestions::Skip
-        } else {
-            RegistrySuggestions::Compute
-        },
-    )
+    let resolved = async {
+        if matches!(caller, ModelResolutionCaller::Seller) && !allow_unverified_model {
+            crate::cli::commands::preload_seller_default_model_registry(contracts, endpoint)
+                .await?;
+        }
+        resolve_registry_content_identity(
+            RegistryRole::Seller,
+            contracts,
+            endpoint,
+            requested_model,
+            // The operator already said "go on". `model_resolution_result` below
+            // turns this Err into a warning when the flag is set, so a suggestion list computed here
+            // is built for a refusal that will not happen. The warning still reports the fact.
+            if allow_unverified_model {
+                RegistrySuggestions::Skip
+            } else {
+                RegistrySuggestions::Compute
+            },
+        )
+        .await
+    }
     .await;
     // `.map(drop)` and that is now correct rather than merely convenient. reported the
     // discarded name as the defect, and the narrower truth is that DISCARDING was never the

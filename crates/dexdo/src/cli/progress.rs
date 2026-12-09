@@ -250,6 +250,17 @@ pub(crate) fn tick(text: impl AsRef<str>) -> bool {
     true
 }
 
+/// Keep an operator message above the live line without truncating amounts to the window.
+pub(crate) fn message(text: &str) -> bool {
+    let Some(shared) = current() else {
+        return false;
+    };
+    let mut guard = lock(&shared);
+    guard.erase();
+    guard.write(&format!("{text}\n"));
+    true
+}
+
 /// Every remaining step ticks and the live line goes, because what comes next is the command's
 /// RESULT -- printed on stdout, which no display controls.
 

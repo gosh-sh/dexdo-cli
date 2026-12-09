@@ -1,0 +1,189 @@
+---
+# Starting, and restarting only when explicitly asked.
+#
+# A restart drops every live gRPC connection. A buyer mid-stream sees a dead
+# gateway and acts on their own policy -- retry_then_reclaim -- so it is never
+# a side effect of a configuration change.
+
+# _sg_market comes from config.yml: manager.yml needs it before this file.
+- name: Say what is missing before the seller can start
+  ansible.builtin.debug:
+    msg:
+      - "no state/market.json -- nothing to start the seller with"
+      - "that step SPENDS money, so it is never done from here:"
+      - "  ssh {{ ansible_host | default(inventory_hostname) }} 'cd {{ seller_gateway_dir }} && ./server.sh bringup'"
+  when: not _sg_market.stat.exists
+
+# Manager-agnostic on purpose: whether the gateway port is bound is what
+# actually matters, and it reads the same under all three managers.
+- name: Check whether the gateway port is bound
+  ansible.builtin.shell:
+    cmd: ss -Hltn "sport = :{{ seller_gateway_listen.split(':') | last }}" | wc -l
+  register: _sg_bound
+  changed_when: false
+  check_mode: false
+
+- name: Note that the running process has stale configuration
+  ansible.builtin.debug:
+    msg:
+      - "configuration changed, and the seller is still running the OLD one"
+      - "policy.json is read ONCE at startup: no SIGHUP, no file watcher"
+      - "re-run with -e seller_gateway_allow_restart=true when you intend to restart"
+  when:
+    # A new binary or a new server.sh makes the running process stale just as
+    # surely as a changed policy does.
+    - >-
+      _sg_env.changed or _sg_policy.changed or _sg_models.changed
+      or _sg_secret.changed or _sg_binary.changed or _sg_scripts.changed
+    - (_sg_bound.stdout | default('0') | trim | int) > 0
+    - not (seller_gateway_allow_restart | bool)
+
+# --- Guards for a restart -----------------------------------------------------
+
+- name: Count live connections on the gateway port
+  ansible.builtin.shell:
+    cmd: >-
+      ss -Htn state established "sport = :{{ seller_gateway_listen.split(':') | last }}"
+      | wc -l
+  register: _sg_conns
+  changed_when: false
+  check_mode: false
+  when:
+    - seller_gateway_allow_restart | bool
+    - seller_gateway_restart_requires_idle | bool
+
+- name: Refuse to restart while a buyer is connected
+  ansible.builtin.fail:
+    msg: >-
+      {{ _sg_conns.stdout | trim }} live connection(s) on the gateway port.
+      Restarting now cuts a buyer mid-stream. Wait, or re-run with
+      -e seller_gateway_restart_requires_idle=false if you accept that.
+  when:
+    - seller_gateway_allow_restart | bool
+    - seller_gateway_restart_requires_idle | bool
+    - (_sg_conns.stdout | default('0') | trim | int) > 0
+
+# --- What this run will do ----------------------------------------------------
+
+- name: Decide whether to act on the process
+  ansible.builtin.set_fact:
+    _sg_action: >-
+      {{ 'restart' if (seller_gateway_allow_restart | bool)
+         else ('start' if (seller_gateway_start | bool)
+                          and (_sg_bound.stdout | default('0') | trim | int) == 0
+               else 'none') }}
+  when: _sg_market.stat.exists
+
+# Byte offset, not line count. server.sh's wait_ready counted LINES before the
+# start and greped from there, and the arithmetic went wrong once already: a
+# genuinely RESTED offer was reported as a failed bring-up because the
+# seller_ready line fell outside the window. Bytes cannot drift that way, and
+# grepping the whole file would find yesterday's offer.
+- name: Note where the log ends before touching the process
+  ansible.builtin.shell:
+    cmd: 'test -f "{{ seller_gateway_dir }}/logs/seller.log" && stat -c%s "{{ seller_gateway_dir }}/logs/seller.log" || echo 0'
+  register: _sg_logsize
+  changed_when: false
+  check_mode: false
+  when: _sg_action | default('none') != 'none'
+
+# --- Act ----------------------------------------------------------------------
+# Pulling the offer off the book is a SEPARATE call and has to happen while the
+# seller is still alive to serve a sudden match. Verified on the live network
+# 2026-08-27: on SIGINT the order keeps resting until its own deadline, up to
+# an hour, and a buyer can match against it and reach a dead gateway.
+# The systemd unit does this in ExecStop; supervisord has no such hook.
+- name: Pull our offers off the book before restarting
+  ansible.builtin.command:
+    cmd: ./server.sh cancel
+    chdir: "{{ seller_gateway_dir }}"
+  when:
+    - _sg_action | default('none') == 'restart'
+    - _sg_manager == 'supervisord'
+  changed_when: true
+
+# failed_when: false, then fail with the log. `supervisorctl` reports rc=7 and
+# "ERROR (spawn error)" for every reason a program did not stay up, including
+# the ordinary one -- the seller exited before startsecs because it refused to
+# run. The reason is always in its own log, never in supervisorctl's output, and
+# chasing that cost two round trips on 2026-10-01 (the real cause was
+# "initial market manifest terms (1,100) do not match TokenContract.getDeal
+# (1,8)"). So the failure is raised here, with the log attached.
+- name: Start or restart under supervisord
+  become: yes
+  ansible.builtin.command:
+    cmd: supervisorctl {{ _sg_action }} {{ seller_gateway_supervisor_program }}
+  when:
+    - _sg_action | default('none') != 'none'
+    - _sg_manager == 'supervisord'
+  register: _sg_sup
+  failed_when: false
+  changed_when: true
+
+- name: Read the seller's own log when supervisord could not start it
+  ansible.builtin.shell:
+    cmd: tail -c 4000 "{{ seller_gateway_dir }}/logs/seller.log" 2>/dev/null | tail -25
+  register: _sg_sup_log
+  changed_when: false
+  when: _sg_sup.rc | default(0) != 0
+
+- name: Fail with the reason the seller did not start
+  ansible.builtin.fail:
+    msg: >-
+      supervisorctl {{ _sg_action }} {{ seller_gateway_supervisor_program }}
+      returned {{ _sg_sup.rc }} ({{ _sg_sup.stdout | default('') | trim }}).
+      supervisorctl says "spawn error" for every start that did not survive
+      startsecs, so the reason is below, from logs/seller.log:
+      {{ _sg_sup_log.stdout_lines | default([]) }}
+  when: _sg_sup.rc | default(0) != 0
+
+- name: Start or restart under systemd
+  ansible.builtin.systemd_service:
+    name: "{{ seller_gateway_systemd_unit }}"
+    state: "{{ 'restarted' if _sg_action == 'restart' else 'started' }}"
+    enabled: true
+  when:
+    - _sg_action | default('none') != 'none'
+    - _sg_manager == 'systemd'
+
+# The setsid+nohup path is server.sh's own; it keeps the pidfile and does its
+# own readiness wait, so there is nothing here to reimplement.
+- name: Start or restart without a process manager
+  ansible.builtin.command:
+    cmd: ./server.sh {{ _sg_action }}
+    chdir: "{{ seller_gateway_dir }}"
+  when:
+    - _sg_action | default('none') != 'none'
+    - _sg_manager == 'none'
+  changed_when: true
+
+# --- Readiness ----------------------------------------------------------------
+# Readiness is a FACT in the log, not an exit code: supervisord reports RUNNING
+# as soon as the process survives startsecs, long before the offer is posted.
+# On a live network the chain read, the gateway self-probe and the posting take
+# tens of seconds.
+- name: Wait for the offer to rest
+  ansible.builtin.shell:
+    cmd: |
+      log="{{ seller_gateway_dir }}/logs/seller.log"
+      from={{ _sg_logsize.stdout | default('0') | trim }}
+      for _ in $(seq {{ seller_gateway_wait_timeout }}); do
+        tail -c "+$((from + 1))" "$log" 2>/dev/null | grep -q 'seller_ready ' && exit 0
+        sleep 1
+      done
+      echo "no seller_ready within {{ seller_gateway_wait_timeout }}s; tail of the log:" >&2
+      tail -c "+$((from + 1))" "$log" 2>/dev/null | tail -40 >&2
+      exit 1
+  register: _sg_ready
+  changed_when: false
+  when:
+    - _sg_action | default('none') != 'none'
+    - _sg_manager in ['supervisord', 'systemd']
+
+- name: Report the offer
+  ansible.builtin.debug:
+    msg: >-
+      {{ (_sg_ready.stdout | default('')) or 'offer rested -- see logs/seller.log for the seller_ready line' }}
+  when:
+    - _sg_action | default('none') != 'none'
+    - _sg_manager in ['supervisord', 'systemd']
